@@ -138,7 +138,9 @@ class H(BaseHTTPRequestHandler):
         t0 = time.time()
         proc = None
         try:
-            proc = subprocess.Popen(["python3", os.path.join(HOME, "ig-fetch.py"), url, out], stdout=subprocess.PIPE,
+            proc = subprocess.Popen(["python3", os.path.join(HOME, "ig-fetch.py"), url, out],
+                                    env=dict(os.environ, **{k: v for k, v in CFG.items() if k.startswith("IG_")}),
+                                    stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True)
             lines, result_seen = [], False
             deadline = t0 + JOB_TIMEOUT
