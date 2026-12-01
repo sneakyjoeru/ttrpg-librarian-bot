@@ -17,8 +17,10 @@
 
 // Strong signals that the transcript belongs to a list/rating video. Kept
 // deliberately conservative: a false positive costs a few extra LLM calls,
-// a false negative keeps the previous (unchecked) behaviour.
-const LIST_VIDEO_RE = /(?:\btop\s*\d+\b|\btier[\s-]?list\b|\branking\b|\brated\b|\brates\b|\btier\b|best of|worst of|list of)/i;
+// a false negative keeps the previous (unchecked) behaviour. Russian stems are
+// included because Librarian summarizes non-English videos too (first live
+// replay, 2026-12-01: a Russian ranking video missed the guard entirely).
+const LIST_VIDEO_RE = /(?:\btop\s*\d+\b|\btier[\s-]?list\b|\branking\b|\brated\b|\brates\b|\btier\b|best of|worst of|list of|тирлист|тир[-\s]?лист|рейтинг|топ[-\s]?\d|список|категор(?:ия|ии|ию|ий)|место в рейтинге)/i;
 
 // Latin/Cyrillic look-alike tier letters (models mix Cyrillic А/В/С with A/B/C).
 const TIER_LOOKALIKE = {

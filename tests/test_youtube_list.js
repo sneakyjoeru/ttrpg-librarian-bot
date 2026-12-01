@@ -37,6 +37,10 @@ t('detects a "top N" transcript', () => {
     assert.strictEqual(isLikelyListVideo('Here are my top 10 TTRPG systems of the year'), true);
 });
 
+t('detects a Russian ranking transcript (auto-captions from the 2026-12-01 video)', () => {
+    assert.strictEqual(isLikelyListVideo('мы распределили их по категориям по числу подписчиков и сравнили конверсию каждого подхода'), true);
+});
+
 t('does not flag an ordinary session recap', () => {
     assert.strictEqual(isLikelyListVideo('Last night the party burned down the tavern and fled the city'), false);
 });
