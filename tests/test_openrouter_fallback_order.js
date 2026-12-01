@@ -19,9 +19,9 @@ function test(name, fn) {
     catch (e) { console.log(`  \u2717 ${name}: ${e.message}`); failed++; }
 }
 
-test('config declares the OpenRouter route with GPT-6 Luna as the model', () => {
+test('config declares the OpenRouter route with GLM 5.3 Flash as the model', () => {
     assert.ok(cfgSrc.includes("'https://openrouter.ai/api/v1/chat/completions'"));
-    assert.ok(cfgSrc.includes("'openai/gpt-6-luna'"));
+    assert.ok(cfgSrc.includes("'z-ai/glm-5.3-flash'"));
     assert.ok(/\$openrouter_api_key/.test(cfgSrc), 'key read from secrets_discord.php');
     assert.ok(cfgSrc.includes('process.env.OPENROUTER_API_KEY'), 'env fallback');
 });
@@ -46,7 +46,7 @@ test('DeepSeek is skipped once OpenRouter answered', () => {
 test('config.js loads and exports the OpenRouter fields', () => {
     process.env.DISCORD_TOKEN = process.env.DISCORD_TOKEN || 'test_token';
     const cfg = require('../src/config');
-    assert.strictEqual(cfg.OPENROUTER_MODEL, 'openai/gpt-6-luna');
+    assert.strictEqual(cfg.OPENROUTER_MODEL, 'z-ai/glm-5.3-flash');
     assert.strictEqual(typeof cfg.openrouterApiKey, 'string');
     assert.ok(cfg.OPENROUTER_TIMEOUT_MS > 0 && cfg.OPENROUTER_MAX_TOKENS > 0);
 });
