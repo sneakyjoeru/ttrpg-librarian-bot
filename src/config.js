@@ -213,7 +213,12 @@ const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL || 'deepseek-flash';
 // OPENROUTER_API_KEY. Skipped automatically when no key is configured.
 const OPENROUTER_API_URL = process.env.OPENROUTER_API_URL || 'https://openrouter.ai/api/v1/chat/completions';
 const OPENROUTER_MODEL = process.env.OPENROUTER_MODEL || 'z-ai/glm-5.3-flash';
-const OPENROUTER_MAX_TOKENS = parseInt(process.env.OPENROUTER_MAX_TOKENS || '4096', 10);
+// GLM 5.3 Flash answers in reasoning mode: the hidden reasoning is billed from
+// this same budget, and 4096 made the large video-transcript prompts come back
+// empty. 16384 leaves room for reasoning + answer (heyrobot measured the same
+// failure at 8192 on 2026-12-01); the transcript path doubles it once more when
+// an answer ends with finish_reason="length" and no content.
+const OPENROUTER_MAX_TOKENS = parseInt(process.env.OPENROUTER_MAX_TOKENS || '16384', 10);
 const OPENROUTER_TIMEOUT_MS = parseInt(process.env.OPENROUTER_TIMEOUT_MS || '90000', 10);
 
 // --- HELP TEXT ---

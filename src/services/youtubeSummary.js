@@ -6,6 +6,7 @@ const axios = require('axios');
 const { PermissionFlagsBits } = require('discord.js');
 const { getYoutubeTranscript } = require('./ytTranscript');
 const { consumeQuota, formatDuration } = require('../utils/quota');
+const { isLikelyListVideo, parseListRoster, parseStructuredRows, missingRosterItems, formatStructuredList } = require('../utils/youtubeList');
 const {
     OLLAMA_URL,
     OLLAMA_MODEL,
@@ -16,7 +17,12 @@ const {
     DISCORD_MESSAGE_LIMIT,
     deepseekApiKey,
     DEEPSEEK_API_URL,
-    DEEPSEEK_MODEL
+    DEEPSEEK_MODEL,
+    openrouterApiKey,
+    OPENROUTER_API_URL,
+    OPENROUTER_MODEL,
+    OPENROUTER_MAX_TOKENS,
+    OPENROUTER_TIMEOUT_MS
 } = require('../config');
 
 const YOUTUBE_LINK_REGEX = /https?:\/\/(?:www\.)?(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=|shorts\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/i;
@@ -28,6 +34,111 @@ const TLDW_KEYWORDS = /(?:tl;?dw|tl;?dr|tldw|tldr|пересказ|переск�
 
 const CHUNK_SIZE = 80000; // chars per transcript chunk before we need a map-reduce summary
 const THREAD_AUTO_ARCHIVE_MINUTES = 1440;
+
+// === List-video completeness guard (ported from heyrobot-discord-bot) ===
+// A ranking video must enumerate every item the author rates. The roster is
+// extracted first, the answer is generated one structured row per roster item
+// and assembled in code, so no rated item can be dropped silently.
+const LIST_SYSTEM_MESSAGE = 'You are Librarian, a TTRPG Discord bot. Answer in English, follow the requested output format exactly and do not add any preamble.';
+
+const LIST_ROSTER_PROMPT = (transcript) => `You are a list analyst. Below is the transcript of a video built around a list or ranking.
+Write EVERY item the author rates, in the order they appear in the video. One line = one item, name only — no number, no tier, no description.
+If the video has no list/ranking (no categories, places or ratings), answer exactly one word: NONE.
+Do not invent items that are not in the transcript. Do not skip any item.
+
+Transcript:
+${transcript}
+
+Answer:`;
+
+const LIST_ROWS_PROMPT = (transcript, roster) => `You are Librarian. Below is the transcript of a ranking video and the full list of participants.
+For EACH participant write exactly one line in the format:
+NAME | TIER | DESCRIPTION
+where TIER is one Latin letter S, A, B, C or D (as in the video) and DESCRIPTION is 1-2 sentences (max 30 words): who they are and how the author rates them.
+If the author places someone between two tiers, give the higher tier and add "(between X and Y)" to the description.
+Do not skip anyone from the list and do not add anyone who is not on it. Keep the order of the list.
+If the author names no tiers at all, put — in TIER — never invent a tier.
+If the author gives numbers for a participant (replies, dates, money), include those numbers in the description.
+
+Participants: ${roster.join(', ')}
+
+Transcript:
+${transcript}
+
+Answer:`;
+
+const LIST_TEXT_PROMPT = (transcript) => `Below is the transcript of a ranking video.
+Write ONLY the summary: 2-3 sentences — what the video is about, the criterion the ranking is built on, the author's main point. No list of participants, no intro, no questions.
+
+Transcript:
+${transcript}
+
+Summary:`;
+
+// === OpenRouter (GLM 5.3 Flash) answer guard ===
+// A reasoning model can spend the whole max_tokens budget before emitting any
+// content and can be cut mid-sentence. An empty or cut answer is retried /
+// continued, and a still-cut answer throws so the caller falls back to
+// DeepSeek instead of shipping half a sentence (ported from heyrobot, 2026-12-01).
+const OPENROUTER_MAX_CONTINUATIONS = 2;
+const OPENROUTER_CONTINUE_PROMPT = 'Continue the answer exactly where it stopped. Do not repeat what you already wrote, do not start over, no preamble — just the continuation.';
+
+async function postOpenRouter(messages, maxTokens) {
+    return axios.post(OPENROUTER_API_URL, {
+        model: OPENROUTER_MODEL,
+        messages,
+        stream: false,
+        temperature: 0.3,
+        max_tokens: maxTokens
+    }, {
+        timeout: OPENROUTER_TIMEOUT_MS,
+        headers: {
+            'Authorization': `Bearer ${openrouterApiKey}`,
+            'Content-Type': 'application/json',
+            'HTTP-Referer': 'https://ttrpg.ee',
+            'X-Title': 'TTRPG Librarian Bot'
+        }
+    });
+}
+
+async function queryOpenRouterGuarded(systemMessage, userPrompt) {
+    const messages = [
+        { role: 'system', content: systemMessage },
+        { role: 'user', content: userPrompt }
+    ];
+    let budget = OPENROUTER_MAX_TOKENS;
+    let response = await postOpenRouter(messages, budget);
+    let choice = (response.data && response.data.choices && response.data.choices[0]) || {};
+    let text = (choice.message && choice.message.content) || '';
+    if (!text && choice.finish_reason === 'length' && budget * 2 <= 32768) {
+        console.warn(`[YouTube Summary] OpenRouter returned empty content at max_tokens=${budget} — retrying with ${budget * 2}`);
+        budget *= 2;
+        response = await postOpenRouter(messages, budget);
+        choice = (response.data && response.data.choices && response.data.choices[0]) || {};
+        text = (choice.message && choice.message.content) || '';
+    }
+    if (!text) throw new Error(`OpenRouter returned empty response (finish=${choice.finish_reason || 'unknown'})`);
+    let finishReason = choice.finish_reason;
+    let lastChunk = text;
+    let continuation = 0;
+    while (finishReason === 'length' && continuation < OPENROUTER_MAX_CONTINUATIONS && text.length < 200000) {
+        continuation += 1;
+        console.warn(`[YouTube Summary] OpenRouter truncated at max_tokens=${budget} — continuing ${continuation}/${OPENROUTER_MAX_CONTINUATIONS}`);
+        messages.push({ role: 'assistant', content: lastChunk });
+        messages.push({ role: 'user', content: OPENROUTER_CONTINUE_PROMPT });
+        const contResponse = await postOpenRouter(messages, budget);
+        const contChoice = (contResponse.data && contResponse.data.choices && contResponse.data.choices[0]) || {};
+        const contText = (contChoice.message && contChoice.message.content) || '';
+        if (!contText) break;
+        text += contText;
+        lastChunk = contText;
+        finishReason = contChoice.finish_reason;
+    }
+    if (finishReason === 'length') {
+        throw new Error(`OpenRouter answer still truncated after ${continuation} continuation(s) (${text.length} chars)`);
+    }
+    return text;
+}
 
 function extractYoutubeVideoId(text) {
     if (!text) return null;
@@ -95,6 +206,18 @@ function getQuotaDecision(message) {
 // what the user experiences as a single request.
 async function callLLM(systemMessage, userPrompt, quotaDecision) {
     let quotaExhaustedNotice = null;
+
+    // Cloud primary: OpenRouter (GLM 5.3 Flash), the same order the RAG path
+    // uses. Empty/cut answers are handled inside the guard; on failure the
+    // request falls through to DeepSeek and then the local Ollama.
+    if (quotaDecision.allowed && openrouterApiKey) {
+        try {
+            const answer = await queryOpenRouterGuarded(systemMessage, userPrompt);
+            return { answer, quotaExhaustedNotice };
+        } catch (openrouterErr) {
+            console.warn(`[YouTube Summary] OpenRouter call failed, falling back to DeepSeek: ${openrouterErr.message}`);
+        }
+    }
 
     if (quotaDecision.allowed && deepseekApiKey) {
         try {
@@ -174,7 +297,44 @@ async function handleYoutubeSummary(client, message, query, videoId) {
         const quotaDecision = getQuotaDecision(message);
 
         let answer;
-        if (transcript.length > CHUNK_SIZE) {
+        let listNotice = null;
+
+        // Ranking videos: deterministic list path (roster -> one row per item ->
+        // assembled in code) so no rated item is dropped.
+        if (transcript.length <= CHUNK_SIZE && isLikelyListVideo(transcript)) {
+            try {
+                if (statusMsg) await statusMsg.edit('⏳ *Checking the full list...*').catch(() => {});
+                const rosterRes = await callLLM(LIST_SYSTEM_MESSAGE, LIST_ROSTER_PROMPT(transcript), quotaDecision);
+                listNotice = rosterRes.quotaExhaustedNotice || listNotice;
+                const roster = parseListRoster(rosterRes.answer || '');
+                if (roster.length) {
+                    const rowsRes = await callLLM(LIST_SYSTEM_MESSAGE, LIST_ROWS_PROMPT(transcript, roster), quotaDecision);
+                    listNotice = rowsRes.quotaExhaustedNotice || listNotice;
+                    let rows = parseStructuredRows(rowsRes.answer || '', roster);
+                    let missing = missingRosterItems(roster, rows);
+                    if (missing.length) {
+                        console.log(`[YouTube Summary] structured pass missed ${missing.length}/${roster.length}: ${missing.join(', ')} — retrying`);
+                        const retryRes = await callLLM(LIST_SYSTEM_MESSAGE, LIST_ROWS_PROMPT(transcript, missing), quotaDecision);
+                        rows = rows.concat(parseStructuredRows(retryRes.answer || '', roster));
+                        const seen = new Set();
+                        rows = rows.filter(row => (seen.has(row.name) ? false : (seen.add(row.name), true)));
+                        missing = missingRosterItems(roster, rows);
+                    }
+                    if (missing.length) console.warn(`[YouTube Summary] list still missing: ${missing.join(', ')}`);
+                    if (statusMsg) await statusMsg.edit('⏳ *Writing the summary...*').catch(() => {});
+                    const textRes = await callLLM(LIST_SYSTEM_MESSAGE, LIST_TEXT_PROMPT(transcript), quotaDecision);
+                    listNotice = textRes.quotaExhaustedNotice || listNotice;
+                    answer = formatStructuredList(textRes.answer || '', rows);
+                    console.log(`[YouTube Summary] list path: ${rows.length}/${roster.length} rows, ${answer.length} chars`);
+                }
+            } catch (listErr) {
+                console.warn(`[YouTube Summary] list path failed, using the plain summary: ${listErr.message}`);
+                answer = null;
+            }
+        }
+        if (answer && listNotice) answer = `${listNotice}\n\n${answer}`;
+
+        if (!answer && transcript.length > CHUNK_SIZE) {
             const chunks = splitIntoChunks(transcript, CHUNK_SIZE);
             const partialSummaries = [];
             for (let i = 0; i < chunks.length; i++) {
@@ -187,7 +347,7 @@ async function handleYoutubeSummary(client, message, query, videoId) {
             const combinePrompt = `Here are summaries of consecutive parts of the same video transcript:\n\n${partialSummaries.map((s, i) => `Part ${i + 1}: ${s}`).join('\n\n')}\n\nCombine these into a single coherent summary of the whole video.${userQuestion ? ` The user specifically asked: "${userQuestion}" — make sure to address that.` : ''}`;
             const { answer: combined, quotaExhaustedNotice } = await callLLM(systemMessage, combinePrompt, quotaDecision);
             answer = quotaExhaustedNotice ? `${quotaExhaustedNotice}\n\n${combined}` : combined;
-        } else {
+        } else if (!answer) {
             const userPrompt = `Video transcript:\n${transcript}\n\nProvide the summary.`;
             const { answer: single, quotaExhaustedNotice } = await callLLM(systemMessage, userPrompt, quotaDecision);
             answer = quotaExhaustedNotice ? `${quotaExhaustedNotice}\n\n${single}` : single;
