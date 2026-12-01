@@ -18,7 +18,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ig_state
 
 HOME = os.path.expanduser("~/android-vm")
-ADB = ["/usr/bin/adb", "-s", "127.0.0.1:5555"]
+ADB_SERIAL = os.environ.get("IG_ADB_SERIAL", "127.0.0.1:5555")
+ROOT_MODE = os.environ.get("IG_ROOT_MODE", "adb")   # adb: BlissOS VM (adb root) | su: Magisk phone (su 0)
+PHONE = os.environ.get("IG_PHONE", "") == "1"       # phone screen policy: POWER wake, screen-off + force-stop between sessions
+ADB = ["/usr/bin/adb", "-s", ADB_SERIAL]
 CACHE = "/data/data/com.instagram.android/cache/ExoPlayerCacheDir"
 RESULT_CACHE = os.path.join(HOME, "media", "cache")
 PACING_F = os.path.join(HOME, "ig-pacing.json")
@@ -35,7 +38,17 @@ def sh(*a, **k):
 
 
 def adb(*a):
+    if ROOT_MODE == "su" and len(a) > 1 and a[0] == "shell":
+        a = ("shell", "su", "0", *a[1:])     # Magisk phone: shell is not root, app-cache reads run via su 0
     return sh(*ADB, *a)
+
+
+def pull_file(src, dst):
+    """adb pull runs as shell; with su-root the cache is root-readable only, so cat it to a world-readable tmp first"""
+    if ROOT_MODE == "su":
+        adb("shell", f"cat {src} > /data/local/tmp/igfetch_pull.bin")
+        return sh(*ADB, "pull", "/data/local/tmp/igfetch_pull.bin", dst)
+    return sh(*ADB, "pull", src, dst)
 
 
 def shortcode_from(arg):
@@ -58,11 +71,13 @@ def media_id(code):
 
 
 def ensure_root():
-    sh("/usr/bin/adb", "connect", "127.0.0.1:5555")
+    if ROOT_MODE == "su":
+        return "uid=0" in adb("shell", "id").stdout
+    sh("/usr/bin/adb", "connect", ADB_SERIAL)
     if "uid=0" not in adb("shell", "id").stdout:
         adb("root")
         time.sleep(4)
-        sh("/usr/bin/adb", "connect", "127.0.0.1:5555")
+        sh("/usr/bin/adb", "connect", ADB_SERIAL)
     return "uid=0" in adb("shell", "id").stdout
 
 
@@ -123,7 +138,7 @@ def deliver_image(mid, code, outdir):
         return None
     area, name = cands[-1]
     tmp = tempfile.mktemp(suffix=".jpg")
-    adb("pull", f"{IMG_DIR}/{name}", tmp)
+    pull_file(f"{IMG_DIR}/{name}", tmp)
     try:
         im = Image.open(tmp)
         im.verify()
@@ -282,8 +297,13 @@ def complete_stream(rep, have, expected, urls):
 
 
 def leave_app():
-    """end the session like a person pressing Home"""
+    """end the session like a person pressing Home; on the phone also kill the app and dark the screen (heat rule)"""
     adb("shell", "am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME")
+    if PHONE:
+        adb("shell", "am", "force-stop", "com.instagram.android")
+        adb("shell", "settings put system screen_off_timeout 3000")   # EMUI power-key off is unreliable; the timeout pulse works
+        time.sleep(6)
+        adb("shell", "settings put system screen_off_timeout 300000")
 
 
 def main():
@@ -320,8 +340,15 @@ def main():
             print("ERROR: could not get adb root"); sys.exit(3)
         time.sleep(random.uniform(2, 7))    # a person does not act the instant a link arrives
         url = f"https://instagram.com/{kind_from(sys.argv[1])}/{code}/"
-        adb("shell", "input keyevent 224")
-        adb("shell", "wm dismiss-keyguard")   # after a VM reboot the lock screen hides the deep-linked app
+        if PHONE:
+            adb("shell", "input keyevent 26")   # EMUI: only POWER wakes this display (WAKEUP/224 does nothing)
+            for _ in range(12):
+                if "mState=ON" in adb("shell", "dumpsys display | grep -i mState=").stdout:
+                    break
+                time.sleep(1)
+        else:
+            adb("shell", "input keyevent 224")
+        adb("shell", "wm dismiss-keyguard")   # the lock screen (root-dismissible on the phone) hides the deep-linked app
         why = warm_up_app()
         if why:
             print("ERROR:", why); sys.exit(4)
@@ -397,7 +424,7 @@ def main():
                 if not m:
                     continue
                 dst = os.path.join(work, b)
-                adb("pull", f, dst)
+                pull_file(f, dst)
                 if os.path.exists(dst):
                     streams.setdefault((m.group(2), m.group(1)), []).append((int(m.group(3)), dst))
             files = {}

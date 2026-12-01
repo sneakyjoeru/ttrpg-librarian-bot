@@ -21,7 +21,11 @@ UI_LOCK = os.path.join(HOME, "vm-ui.lock")
 # Both optional - without them the state is still tracked, only the Discord alert is skipped.
 ENVF = os.path.expanduser(os.environ.get("IG_ALERT_ENV_FILE", "~/android-vm/ig-alert.env"))
 CHANNEL = os.environ.get("IG_ALERT_CHANNEL_ID", "")
-ADB = ["/usr/bin/adb", "-s", "127.0.0.1:5555"]
+ADB_SERIAL = os.environ.get("IG_ADB_SERIAL", "127.0.0.1:5555")
+ROOT_MODE = os.environ.get("IG_ROOT_MODE", "adb")   # adb: BlissOS VM | su: Magisk phone (P30 Pro)
+PHONE = os.environ.get("IG_PHONE", "") == "1"       # phone screen policy (POWER wake, /data/local/tmp screencap)
+TMP = "/data/local/tmp" if PHONE else "/sdcard"
+ADB = ["/usr/bin/adb", "-s", ADB_SERIAL]
 BAD = ("BLOCKED", "LOGGED_OUT", "PENDING")
 
 BLOCK_WORDS = (
@@ -38,6 +42,8 @@ def sh(*a, timeout=30):
 
 
 def adb(*a, timeout=30):
+    if ROOT_MODE == "su" and len(a) > 1 and a[0] == "shell":
+        a = ("shell", "su", "0", *a[1:])     # Magisk phone: shell is not root, run the app-cache reads via su 0
     return sh(*ADB, *a, timeout=timeout)
 
 
@@ -78,10 +84,10 @@ def read_screen(wait=0.0):
         time.sleep(wait)
     focus = adb("shell", "dumpsys window | grep -m1 mCurrentFocus").stdout.strip()
     png = tempfile.mktemp(prefix="igstate_", suffix=".png")
-    adb("shell", "screencap -p /sdcard/_st.png")
-    r = adb("pull", "/sdcard/_st.png", png)
-    adb("shell", "rm -f /sdcard/_st.png")
-    xml = adb("shell", "uiautomator dump /sdcard/_st.xml >/dev/null 2>&1; cat /sdcard/_st.xml; rm -f /sdcard/_st.xml", timeout=40).stdout
+    adb("shell", f"screencap -p {TMP}/_st.png")   # EMUI screencap cannot write /sdcard (SELinux); phone uses world-readable tmp
+    r = adb("pull", f"{TMP}/_st.png", png)
+    adb("shell", f"rm -f {TMP}/_st.png")
+    xml = adb("shell", f"uiautomator dump {TMP}/_st.xml >/dev/null 2>&1; cat {TMP}/_st.xml; rm -f {TMP}/_st.xml", timeout=40).stdout
     texts = []
     for t in re.findall(r'(?:text|content-desc)="([^"]*)"', xml):
         t = t.strip()
@@ -169,10 +175,11 @@ def check(force=False):
     except OSError:
         return "skip (VM busy)"
     try:
-        sh("/usr/bin/adb", "connect", "127.0.0.1:5555")
+        if ROOT_MODE != "su":
+            sh("/usr/bin/adb", "connect", ADB_SERIAL)
         if adb("get-state").stdout.strip() != "device":
             return "skip (VM down)"
-        adb("shell", "input keyevent 224")
+        adb("shell", "input keyevent 26" if PHONE else "input keyevent 224")
         adb("shell", "am", "start", "-n", "com.instagram.android/.activity.MainTabActivity")
         time.sleep(random.uniform(12, 18))
         focus, texts, png = read_screen()

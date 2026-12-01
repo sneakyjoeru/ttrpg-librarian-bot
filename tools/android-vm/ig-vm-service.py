@@ -45,6 +45,8 @@ TOKEN = CFG["IG_VM_TOKEN"]
 ALLOWED = {g.strip() for g in CFG.get("IG_VM_ALLOWED_GUILDS", "").split(",") if g.strip()}
 BIND = CFG.get("IG_VM_BIND", "127.0.0.1")
 PORT = int(CFG.get("IG_VM_PORT", "8911"))
+ADB_SERIAL = CFG.get("IG_ADB_SERIAL", "127.0.0.1:5555")   # P30 Pro phone: IG_ADB_SERIAL=<adb-serial>
+ROOT_MODE = CFG.get("IG_ROOT_MODE", "adb")                 # su on the phone (Magisk), adb on the VM
 if not TOKEN or len(TOKEN) < 24 or not ALLOWED:
     sys.exit("refusing to start: need IG_VM_TOKEN (>=24 chars) and IG_VM_ALLOWED_GUILDS")
 
@@ -60,8 +62,9 @@ def log(msg):
 
 def vm_state():
     try:
-        subprocess.run(["/usr/bin/adb", "connect", "127.0.0.1:5555"], capture_output=True, text=True, timeout=10)
-        r = subprocess.run(["/usr/bin/adb", "-s", "127.0.0.1:5555", "get-state"], capture_output=True, text=True, timeout=10)
+        if ROOT_MODE != "su":
+            subprocess.run(["/usr/bin/adb", "connect", ADB_SERIAL], capture_output=True, text=True, timeout=10)
+        r = subprocess.run(["/usr/bin/adb", "-s", ADB_SERIAL, "get-state"], capture_output=True, text=True, timeout=10)
         return r.stdout.strip() or "down"
     except Exception:
         return "down"
