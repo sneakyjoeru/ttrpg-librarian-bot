@@ -179,7 +179,13 @@ def main():
     adb("shell", "rm -f '%s'" % src.replace("'", "'\\''"))
     with open(LOG, "a") as f:
         f.write("%s %s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), src, os.path.getsize(dest)))
+    # phone rules: end on the main screen with the screen off, no app left running
     adb("shell", "am force-stop com.instagram.android")
+    adb("shell", "am start -a android.intent.action.MAIN -c android.intent.category.HOME")
+    if os.environ.get("IG_KEEP_SCREEN", "") != "1":
+        adb("shell", "settings put system screen_off_timeout 3000")
+        time.sleep(5)
+        adb("shell", "settings put system screen_off_timeout 300000")
     print("DOWNLOAD %s from %s" % (code, name))
     print("RESULT %s %d bytes" % (dest, os.path.getsize(dest)))
 
