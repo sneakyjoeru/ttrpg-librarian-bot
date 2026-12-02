@@ -129,8 +129,20 @@ def main():
         print("ERROR: %s (%s missing)" % (what, label))
         return False
 
-    if not tap_text("More", what="post UI not found"):
-        sys.exit(4)
+    def exists(xml, label):
+        return any(label in m.group(1) for m in re.finditer(r'<node[^>]*?(?:text|content-desc)="([^"]*)"', xml))
+
+    # photo posts expose a direct "Download" action; reels hide it behind More -> Download options
+    x = ui()
+    if not exists(x, "Download options"):
+        d = center(x, "Download")
+        if d:
+            adb("shell", "input tap %d %d" % d)
+            time.sleep(2.5)
+            x = ui()
+    if not exists(x, "Download options"):
+        if not tap_text("More", what="post UI not found"):
+            sys.exit(4)
     if not tap_text("Download options", what="patched app missing download"):
         sys.exit(4)
     if not tap_text("Download current media", what="download action failed"):
