@@ -56,6 +56,33 @@ t('returns an empty roster for NONE', () => {
     assert.deepStrictEqual(parseListRoster('NONE'), []);
 });
 
+t('keeps multi-word claim items (heyrobot 42f07f0 port; videos AHR2RdtW2yk / 4ui9kF2Ys-4)', () => {
+    // Claim/thesis videos rate full phrases, not person names: the old
+    // 4-word / 80-char cap dropped 9 of the 14 claims the model enumerated,
+    // so the structured list posted only a fraction of the items.
+    const raw = [
+        'Равные права не устраняют различия между полами',
+        'Зависть к пенису',
+        'Женщины более нарциссичны и сильнее нуждаются быть любимыми, чем любить самим',
+        'Комплекс Мадонны-блудницы',
+        'Препятствие усиливает желание',
+        'Сексуальное удовлетворение в браке падает через три-пять лет, женщины страдают сильнее',
+        'Женская этика и чувство справедливости менее безличны и более основаны на чувствах',
+        'Жена должна сделать мужа своим ребёнком',
+        'Второй брак лучше первого',
+        'Женщины около 30 психически ригидны и неизменны',
+        'У женщин слабее социальные интересы',
+        'Мазохизм — истинно женская черта',
+        'Женщины мало внесли в открытия и изобретения',
+        'Женщины враждебны цивилизации',
+    ].join('\n');
+    const roster = parseListRoster(raw);
+    assert.strictEqual(roster.length, 14);
+    assert.ok(roster.includes('Мазохизм — истинно женская черта'));
+    assert.ok(roster.includes('Женщины более нарциссичны и сильнее нуждаются быть любимыми, чем любить самим'));
+    assert.ok(roster.includes('Равные права не устраняют различия между полами'));
+});
+
 console.log('parseStructuredRows');
 
 t('parses rows and folds a misspelled name back to the roster spelling', () => {

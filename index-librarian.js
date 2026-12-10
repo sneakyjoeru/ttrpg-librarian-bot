@@ -951,11 +951,12 @@ async function catchUpMissedForumLinks(maxLookbackHours = null) {
     console.log('[Catch-Up Forum] Catch-up check completed.');
 }
 
-// --- MANUAL FORUM-LINK REPLAY ---
-// Re-processes forum links listed in data/forum-replay.json — used to replay
-// a link after a handler fix without waiting for a user to post it again.
-// Formats (array, or a single object/string):
+// --- MANUAL LINK REPLAY ---
+// Re-processes forum and YouTube links listed in data/forum-replay.json —
+// used to replay a link after a handler fix without waiting for a user to
+// post it again. Formats (array, or a single object/string):
 //   ["https://www.reddit.com/r/.../comments/...", ...]
+//   ["https://www.youtube.com/watch?v=...", ...]
 //   [{"url": "https://...", "channelId": "123"}, ...]
 // channelId defaults to GENERAL_CHANNEL_ID. The manifest is consumed on a
 // successful pass (renamed to forum-replay.json.done-<ts>) so restarts do
@@ -980,6 +981,7 @@ async function replayForumLinks() {
         return;
     }
     const { FORUM_URL_REGEX, handleForumMessage } = require('./src/handlers/forumHandler');
+    const { YOUTUBE_LINK_REGEX, handleYoutubeSummary } = require('./src/services/youtubeSummary');
 
     // Repost under sneakyjoe's identity (webhook username/avatar) so the
     // replay looks like the original post.
@@ -995,7 +997,9 @@ async function replayForumLinks() {
     for (const entry of entries) {
         const url = typeof entry === 'string' ? entry : (entry && entry.url);
         const channelId = (typeof entry === 'object' && entry !== null && entry.channelId) || GENERAL_CHANNEL_ID;
-        if (!url || !FORUM_URL_REGEX.test(url)) {
+        const ytMatch = url ? url.match(YOUTUBE_LINK_REGEX) : null;
+        const isForum = !!url && FORUM_URL_REGEX.test(url);
+        if (!ytMatch && !isForum) {
             console.warn('[Replay] Skipping invalid entry:', JSON.stringify(entry));
             continue;
         }
@@ -1029,7 +1033,11 @@ async function replayForumLinks() {
 
         console.log(`[Replay] Re-processing ${url} in channel ${channel.id}`);
         try {
-            await handleForumMessage(client, synthMsg, url, url, null);
+            if (ytMatch) {
+                await handleYoutubeSummary(client, synthMsg, url, ytMatch[1]);
+            } else {
+                await handleForumMessage(client, synthMsg, url, url, null);
+            }
             processed++;
         } catch (err) {
             console.error(`[Replay] Failed for ${url}:`, err.message);

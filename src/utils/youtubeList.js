@@ -74,9 +74,17 @@ function parseListRoster(raw) {
         if (!text) continue;
         if (/^(?:none|нет|ничего нет|n\/a|—|-)$/i.test(text)) continue;
         text = text.replace(/\s*\([^)]*\)\s*$/, '').trim();
-        if (text.length < 2 || text.length > 80) continue;
+        if (text.length < 2 || text.length > 160) continue;
         if (/(?:^|\s)(?:tier|тир|rating|оценка)(?:\s|$)/i.test(text)) continue;
-        if (text.split(/\s+/).length > 4) continue;
+        // Word count skips standalone punctuation tokens ("Мазохизм — черта"
+        // is four words, not five). Not every list video is a person tier
+        // list: claim/thesis videos rate full phrases, so the cap is generous
+        // (ported from heyrobot 42f07f0, 2026-12-08, video AHR2RdtW2yk: the
+        // old 4-word cap built for person names dropped 9 of the 14 claims;
+        // the same shape hit the Librarian on video 4ui9kF2Ys-4, 2026-12-10,
+        // where the roster collapsed to 1/1 rows).
+        const words = text.split(/\s+/).filter(w => /[\p{L}\p{N}]/u.test(w));
+        if (words.length > 15) continue;
         const key = normalizeName(text);
         if (!key || seen.has(key)) continue;
         seen.add(key);

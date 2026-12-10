@@ -42,7 +42,8 @@ const THREAD_AUTO_ARCHIVE_MINUTES = 1440;
 const LIST_SYSTEM_MESSAGE = 'You are Librarian, a TTRPG Discord bot. Answer in English, follow the requested output format exactly and do not add any preamble.';
 
 const LIST_ROSTER_PROMPT = (transcript) => `You are a list analyst. Below is the transcript of a video built around a list or ranking.
-Write EVERY item the author rates, in the order they appear in the video. One line = one item, name only — no number, no tier, no description.
+Write EVERY item the author rates, in the order they appear in the video. One line = one item — no number, no tier, no description.
+An item is the participant's name OR the wording of a rated claim/thesis: if the video rates claims or thesis statements rather than people, write each claim out in full (a phrase of several words is fine).
 If the video has no list/ranking (no categories, places or ratings), answer exactly one word: NONE.
 Do not invent items that are not in the transcript. Do not skip any item.
 
@@ -51,16 +52,16 @@ ${transcript}
 
 Answer:`;
 
-const LIST_ROWS_PROMPT = (transcript, roster) => `You are Librarian. Below is the transcript of a ranking video and the full list of participants.
-For EACH participant write exactly one line in the format:
+const LIST_ROWS_PROMPT = (transcript, roster) => `You are Librarian. Below is the transcript of a ranking video and the full list of items.
+For EACH item write exactly one line in the format:
 NAME | TIER | DESCRIPTION
-where TIER is one Latin letter S, A, B, C or D (as in the video) and DESCRIPTION is 1-2 sentences (max 30 words): who they are and how the author rates them.
+where TIER is one Latin letter S, A, B, C or D (as in the video) and DESCRIPTION is 1-2 sentences (max 30 words): what the item is (a participant or a claim) and how the author rates them.
 If the author places someone between two tiers, give the higher tier and add "(between X and Y)" to the description.
-Do not skip anyone from the list and do not add anyone who is not on it. Keep the order of the list.
+Do not skip any item from the list and do not add anything that is not on it. Keep the order of the list.
 If the author names no tiers at all, put — in TIER — never invent a tier.
-If the author gives numbers for a participant (replies, dates, money), include those numbers in the description.
+If the author gives numbers for an item (replies, dates, money), include those numbers in the description.
 
-Participants: ${roster.join(', ')}
+Items: ${roster.join(', ')}
 
 Transcript:
 ${transcript}
