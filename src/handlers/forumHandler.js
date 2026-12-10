@@ -186,10 +186,31 @@ async function fetchViaBrowser(postUrl) {
                 if (src && !src.includes(${JSON.stringify(staticHost)})) data.videos.push(src.replace(/&amp;/g, '&'));
             }
             const postHtml = postContainer ? postContainer.outerHTML : '';
-            const vReddRegex = new RegExp('https:\\/\\/' + ${JSON.stringify(vHost).replace(/\./g, '\\.')} + '\\/[a-zA-Z0-9_-]+', 'gi');
+            const vReddBase = ${JSON.stringify(vHost).replace(/\./g, '\\.')};
+            const vReddRegex = new RegExp('https:\\/\\/' + vReddBase + '\\/[a-zA-Z0-9_-]+', 'gi');
             const vReddUrls = postHtml.match(vReddRegex) || [];
+            // The new video player embeds a signed HLS playlist URL in the
+            // post HTML (the <video> element itself uses a blob: source).
+            // The bare v.redd.it/<id> link only resolves through the post
+            // page, which now requires account auth; the playlist feeds
+            // yt-dlp's HLS downloader directly, no auth needed. Collect
+            // playlist URLs and drop the bare link for the same id.
+            const hlsRegex = new RegExp('https:\\/\\/' + vReddBase + '\\/[a-zA-Z0-9_-]+\\/HLSPlaylist\\.m3u8[a-zA-Z0-9_.\\/?&=%,;,-]*', 'gi');
+            const hlsIds = new Set();
+            const hlsClean = [];
+            for (const u of (postHtml.match(hlsRegex) || [])) {
+                const c = u.replace(/&amp;/g, '&');
+                const idm = c.match(new RegExp(vReddBase + '\\/([a-zA-Z0-9_-]+)'));
+                if (idm) hlsIds.add(idm[1]);
+                if (!hlsClean.includes(c)) hlsClean.push(c);
+            }
             for (const u of vReddUrls) {
                 const c = u.replace(/&amp;/g, '&');
+                const idm = c.match(new RegExp(vReddBase + '\\/([a-zA-Z0-9_-]+)'));
+                if (idm && hlsIds.has(idm[1])) continue;
+                if (!data.videos.includes(c)) data.videos.push(c);
+            }
+            for (const c of hlsClean) {
                 if (!data.videos.includes(c)) data.videos.push(c);
             }
             // Extract fallback_url MP4s BEFORE the image filter so hasVideo
@@ -320,15 +341,30 @@ async function downloadMedia(mediaUrls, isVideoMap, fileLimit, postUrl) {
 
         try {
             if (isVideo && ytDlp) {
-                const ytdlpUrl = url.includes(_V) && postUrl ? postUrl : url;
-                console.log(`[Forum Interceptor] Downloading video ${i}: url=${url.substring(0, 60)}... ytdlpUrl=${ytdlpUrl.substring(0, 60)}...`);
-                const dl = await downloadWithYtDlp(ytdlpUrl, `forum_${Date.now()}_${i}`);
+                // Bare v.redd.it/<id> links: yt-dlp's Reddit extractor now
+                // demands account auth on the post page, but the video's HLS
+                // playlist is publicly fetchable — resolve the bare link to
+                // its playlist first, post page as fallback. Direct media
+                // URLs (the signed HLS playlist the post HTML embeds) go to
+                // yt-dlp as-is.
+                const bareVRedd = url.match(new RegExp('^https?:\\/\\/' + _V + '\\/([a-zA-Z0-9_-]+)/?$'));
+                const ytdlpCandidates = bareVRedd
+                    ? [`https://${_V}/${bareVRedd[1]}/HLSPlaylist.m3u8`, ...(postUrl ? [postUrl] : [])]
+                    : [url];
+                let dl = null;
+                for (let ci = 0; ci < ytdlpCandidates.length; ci++) {
+                    const ytdlpUrl = ytdlpCandidates[ci];
+                    console.log(`[Forum Interceptor] Downloading video ${i}: url=${url.substring(0, 60)}... ytdlpUrl=${ytdlpUrl.substring(0, 80)}...`);
+                    dl = await downloadWithYtDlp(ytdlpUrl, `forum_${Date.now()}_${i}_${ci}`);
+                    if (dl && dl.length > 0) {
+                        console.log(`[Forum Interceptor] yt-dlp OK: ${dl.length} file(s), sizes: ${dl.map(a => (a.attachment.length / 1024 / 1024).toFixed(1) + 'MB').join(', ')}`);
+                        break;
+                    }
+                    console.warn(`[Forum Interceptor] yt-dlp returned null for video ${i} via ${ytdlpUrl.substring(0, 60)}`);
+                }
                 if (dl && dl.length > 0) {
-                    console.log(`[Forum Interceptor] yt-dlp OK: ${dl.length} file(s), sizes: ${dl.map(a => (a.attachment.length / 1024 / 1024).toFixed(1) + 'MB').join(', ')}`);
                     attachments.push(...dl.slice(0, MAX_MEDIA_ITEMS - attachments.length));
                     continue;
-                } else {
-                    console.warn(`[Forum Interceptor] yt-dlp returned null for video ${i}`);
                 }
             }
 

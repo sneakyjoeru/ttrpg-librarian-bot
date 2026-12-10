@@ -231,6 +231,12 @@ client.once(Events.ClientReady, async () => {
         console.error('[Catch-Up] Forum catch-up task failed:', err.message);
     });
 
+    // Replay forum links listed in data/forum-replay.json (manual re-processing
+    // after a handler fix; manifest consumed on a successful pass).
+    replayForumLinks().catch(err => {
+        console.error('[Replay] Forum replay task failed:', err.message);
+    });
+
     // One-time extended catch-up: if CATCHUP_EXTENDED_HOURS env var is set,
     // run a SECOND catch-up scan with an extended lookback window. This
     // covers links posted during long outages (>6h) that the default 6-hour
@@ -943,6 +949,101 @@ async function catchUpMissedForumLinks(maxLookbackHours = null) {
         console.error('[Catch-Up Forum] Error:', err.message);
     }
     console.log('[Catch-Up Forum] Catch-up check completed.');
+}
+
+// --- MANUAL FORUM-LINK REPLAY ---
+// Re-processes forum links listed in data/forum-replay.json — used to replay
+// a link after a handler fix without waiting for a user to post it again.
+// Formats (array, or a single object/string):
+//   ["https://www.reddit.com/r/.../comments/...", ...]
+//   [{"url": "https://...", "channelId": "123"}, ...]
+// channelId defaults to GENERAL_CHANNEL_ID. The manifest is consumed on a
+// successful pass (renamed to forum-replay.json.done-<ts>) so restarts do
+// not re-run it. data/*.json lives only on the bot host (SMB-mirror excluded).
+async function replayForumLinks() {
+    const path = require('path');
+    const replayPath = path.join(__dirname, 'data', 'forum-replay.json');
+    if (!fs.existsSync(replayPath)) return;
+    let entries;
+    try {
+        entries = JSON.parse(fs.readFileSync(replayPath, 'utf8'));
+    } catch (err) {
+        console.error('[Replay] Could not parse data/forum-replay.json:', err.message);
+        return;
+    }
+    if (!Array.isArray(entries)) entries = [entries];
+    if (entries.length === 0) return;
+
+    const guild = client.guilds.cache.get(SERVER_ID);
+    if (!guild) {
+        console.warn('[Replay] Guild not in cache, skipping replay.');
+        return;
+    }
+    const { FORUM_URL_REGEX, handleForumMessage } = require('./src/handlers/forumHandler');
+
+    // Repost under sneakyjoe's identity (webhook username/avatar) so the
+    // replay looks like the original post.
+    const sneakyJoeMember = await guild.members.fetch(SNEAKYJOE_USER_ID).catch(() => null);
+    const authorSrc = sneakyJoeMember ? sneakyJoeMember.user : {
+        id: client.user.id,
+        username: client.user.username,
+        tag: client.user.tag,
+        displayAvatarURL: (opts) => client.user.displayAvatarURL(opts)
+    };
+
+    let processed = 0;
+    for (const entry of entries) {
+        const url = typeof entry === 'string' ? entry : (entry && entry.url);
+        const channelId = (typeof entry === 'object' && entry !== null && entry.channelId) || GENERAL_CHANNEL_ID;
+        if (!url || !FORUM_URL_REGEX.test(url)) {
+            console.warn('[Replay] Skipping invalid entry:', JSON.stringify(entry));
+            continue;
+        }
+        let channel = guild.channels.cache.get(channelId);
+        if (!channel) {
+            try { channel = await guild.channels.fetch(channelId); } catch (_) { /* handled below */ }
+        }
+        if (!channel || typeof channel.isTextBased !== 'function' || !channel.isTextBased()) {
+            console.warn(`[Replay] Channel ${channelId} not available for ${url}`);
+            continue;
+        }
+
+        // Synthetic message shaped like a real one — same Proxy-free pattern
+        // as the startup recovery path, covering every field handleForumMessage
+        // + sendWorkingPlaceholder touch (id, channel, author, member, guild,
+        // content, attachments, delete/edit/reply/fetch).
+        const synthMsg = {
+            id: `replay_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+            content: url,
+            cleanContent: url,
+            guild: guild,
+            channel: channel,
+            member: sneakyJoeMember,
+            author: authorSrc,
+            attachments: { size: 0 },
+            delete: async () => true,
+            edit: async () => synthMsg,
+            reply: async (opts) => channel.send(opts).catch(() => null),
+            fetch: async () => synthMsg
+        };
+
+        console.log(`[Replay] Re-processing ${url} in channel ${channel.id}`);
+        try {
+            await handleForumMessage(client, synthMsg, url, url, null);
+            processed++;
+        } catch (err) {
+            console.error(`[Replay] Failed for ${url}:`, err.message);
+        }
+    }
+
+    if (processed > 0) {
+        try {
+            fs.renameSync(replayPath, replayPath + '.done-' + Date.now());
+            console.log(`[Replay] Done — ${processed} link(s) queued; manifest renamed.`);
+        } catch (err) {
+            console.error('[Replay] Could not rename manifest:', err.message);
+        }
+    }
 }
 
 // --- CLEANUP ABANDONED IN-PROGRESS PLACEHOLDERS ---
