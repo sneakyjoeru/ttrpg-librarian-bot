@@ -299,6 +299,7 @@ async function handleYoutubeSummary(client, message, query, videoId) {
 
         let answer;
         let listNotice = null;
+        let listTldr = null;
 
         // Ranking videos: deterministic list path (roster -> one row per item ->
         // assembled in code) so no rated item is dropped.
@@ -325,7 +326,11 @@ async function handleYoutubeSummary(client, message, query, videoId) {
                     if (statusMsg) await statusMsg.edit('⏳ *Writing the summary...*').catch(() => {});
                     const textRes = await callLLM(LIST_SYSTEM_MESSAGE, LIST_TEXT_PROMPT(transcript), quotaDecision);
                     listNotice = textRes.quotaExhaustedNotice || listNotice;
-                    answer = formatStructuredList(textRes.answer || '', rows);
+                    // Owner spec (heyrobot 2026-12-05, ports 94c9dd7/7fd77d6):
+                    // the full list goes first, the TLDR lands as the LAST
+                    // message in the thread.
+                    listTldr = (textRes.answer || '').trim();
+                    answer = formatStructuredList('', rows);
                     console.log(`[YouTube Summary] list path: ${rows.length}/${roster.length} rows, ${answer.length} chars`);
                 }
             } catch (listErr) {
@@ -373,6 +378,8 @@ async function handleYoutubeSummary(client, message, query, videoId) {
                 for (const chunk of chunks) {
                     await thread.send(chunk);
                 }
+                // The TLDR lands LAST in the thread (owner spec 2026-12-05).
+                if (listTldr) await thread.send(`**TLDR:** ${listTldr}`).catch(() => {});
                 return;
             } catch (threadErr) {
                 console.warn('[YouTube Summary] Thread post failed, falling back to plain messages:', threadErr.message);
@@ -387,6 +394,7 @@ async function handleYoutubeSummary(client, message, query, videoId) {
         for (let i = 1; i < chunks.length; i++) {
             await message.channel.send(chunks[i]).catch(() => {});
         }
+        if (listTldr) await message.channel.send(`**TLDR:** ${listTldr}`).catch(() => {});
     } catch (err) {
         clearInterval(typingInterval);
         console.error('[YouTube Summary] Pipeline error:', err);

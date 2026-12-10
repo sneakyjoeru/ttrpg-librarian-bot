@@ -180,7 +180,11 @@ function formatStructuredList(summary, rows) {
         if (!byTier.has(row.tier)) byTier.set(row.tier, []);
         byTier.get(row.tier).push(row);
     }
-    const lines = [`VIDEO SUMMARY — ${String(summary || '').trim()}`, '', 'FULL LIST'];
+    const summaryText = String(summary || '').trim();
+    // Empty summary = the TLDR is posted as its own LAST message in the
+    // thread (owner spec 2026-12-05, heyrobot ports 94c9dd7/7fd77d6) — the
+    // list body then starts directly with FULL LIST.
+    const lines = summaryText ? [`VIDEO SUMMARY — ${summaryText}`, '', 'FULL LIST'] : ['FULL LIST'];
     let number = 0;
     for (const [tier, items] of byTier) {
         if (!items.length) continue;

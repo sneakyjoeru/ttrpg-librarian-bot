@@ -196,4 +196,19 @@ t('labels tierless rows honestly instead of inventing a tier header', () => {
     ]);
 });
 
+t('omits the summary section when the TLDR is posted separately (TLDR-last layout)', () => {
+    const rows = [
+        { name: 'Maksim Kats', tier: 'A', desc: 'blogger.' },
+        { name: 'Ilya Yashin', tier: 'B', desc: 'activist.' },
+    ];
+    assert.deepStrictEqual(formatStructuredList('', rows).split('\n'), [
+        'FULL LIST',
+        'A-tier',
+        '1. Maksim Kats — blogger.',
+        '',
+        'B-tier',
+        '2. Ilya Yashin — activist.',
+    ]);
+});
+
 console.log(`\n${passed} passed${process.exitCode ? ', some FAILED' : ''}`);
