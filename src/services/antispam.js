@@ -46,6 +46,8 @@ const {
     ANTISPAM_CHANNEL_THRESHOLD,
     ANTISPAM_MENTION_WINDOW_MS,
     ANTISPAM_MENTION_COUNT,
+    ANTISPAM_DUP_WINDOW_MS,
+    ANTISPAM_DUP_COUNT,
     ANTISPAM_NEWBIE_DAYS,
     ANTISPAM_TIMEOUT_DAYS,
     ANTISPAM_MIN_MESSAGE_LEN,
@@ -143,6 +145,27 @@ function findMentionBurst(msgs, now) {
     const keys = new Set(fresh.map(m => m.k));
     if (keys.size !== 1) return null; // not all identical → not the spam pattern
     return { key: fresh[0].k, count: everyone.length, channels: new Set(fresh.map(m => m.c)) };
+}
+
+/**
+ * Rapid-duplicate trigger (owner 2026-12-15: "duplicate burst - also within
+ * 5m"): the SAME message key posted ANTISPAM_DUP_COUNT times within
+ * ANTISPAM_DUP_WINDOW_MS, in ANY number of channels. Catches a rapid
+ * identical-post storm in one or a few channels before the >4-channel / 1-hour
+ * bar is reached — a strict superset of a 5-minute >4-channel rule (5 channel
+ * posts in 5m = 5 identical messages in 5m). Returns the burst or null.
+ * @param {{k:string,c:string,m:string,t:number,e:boolean}[]} msgs
+ */
+function findRapidDuplicateBurst(msgs, now) {
+    const fresh = (msgs || []).filter(m => m.t >= now - ANTISPAM_DUP_WINDOW_MS);
+    const counts = new Map();
+    for (const m of fresh) counts.set(m.k, (counts.get(m.k) || 0) + 1);
+    for (const [k, count] of counts) {
+        if (count >= ANTISPAM_DUP_COUNT) {
+            return { key: k, count, channels: new Set(fresh.filter(m => m.k === k).map(m => m.c)) };
+        }
+    }
+    return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -376,7 +399,8 @@ async function _processMessage(client, message, key) {
     // 5-channel / 1-hour bar is reached.
     const channelBurst = findDuplicateBurst(entry.msgs, now);
     const mentionBurst = channelBurst ? null : findMentionBurst(entry.msgs, now);
-    const burst = channelBurst || mentionBurst;
+    const rapidDupBurst = (channelBurst || mentionBurst) ? null : findRapidDuplicateBurst(entry.msgs, now);
+    const burst = channelBurst || mentionBurst || rapidDupBurst;
     if (!burst) return false;
 
     const user = message.author;
@@ -384,7 +408,9 @@ async function _processMessage(client, message, key) {
     const tenureDays = Math.floor((now - joinedAt) / DAY_MS);
     const head = channelBurst
         ? `same message posted in ${channelBurst.channels.size} channels within ${ANTISPAM_WINDOW_MS / 3600000}h`
-        : `@everyone mentioned ${mentionBurst.count}x within ${ANTISPAM_MENTION_WINDOW_MS / 60000}m and all messages identical (rate-limit spam signal)`;
+        : mentionBurst
+            ? `@everyone mentioned ${mentionBurst.count}x within ${ANTISPAM_MENTION_WINDOW_MS / 60000}m and all messages identical (rate-limit spam signal)`
+            : `same message posted ${rapidDupBurst.count}x within ${ANTISPAM_DUP_WINDOW_MS / 60000}m (rapid duplicate burst)`;
     const why = head +
         (tenureDays < ANTISPAM_NEWBIE_DAYS
             ? ` (joined ${tenureDays}d ago)`
@@ -421,4 +447,5 @@ module.exports = {
     mentionsEveryone,
     findDuplicateBurst,
     findMentionBurst,
+    findRapidDuplicateBurst,
 };

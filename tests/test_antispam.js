@@ -206,6 +206,27 @@ const IMG = [{ name: 'bonus.png', size: 12345, contentType: 'image/png' }];
         assert.strictEqual(antispam.findMentionBurst(msgs, t5), null);
     });
 
+    console.log('rapid duplicate trigger (pure)');
+    const t6 = Date.now();
+    await test('5 identical in 5m (one channel) → burst', () => {
+        const msgs = [0, 1, 2, 3, 4].map(i => ({ k: 'K', c: 'c1', m: `m${i}`, t: t6 - i * 1000, e: false }));
+        const b = antispam.findRapidDuplicateBurst(msgs, t6);
+        assert.ok(b && b.count === 5);
+    });
+    await test('4 identical in 5m → no burst', () => {
+        const msgs = [0, 1, 2, 3].map(i => ({ k: 'K', c: 'c1', m: `m${i}`, t: t6 - i * 1000, e: false }));
+        assert.strictEqual(antispam.findRapidDuplicateBurst(msgs, t6), null);
+    });
+    await test('5 identical but one older than 5m → no burst', () => {
+        const msgs = [0, 1, 2, 3].map(i => ({ k: 'K', c: 'c1', m: `m${i}`, t: t6 - i * 1000, e: false }));
+        msgs.push({ k: 'K', c: 'c1', m: 'm4', t: t6 - 6 * 60 * 1000, e: false }); // stale
+        assert.strictEqual(antispam.findRapidDuplicateBurst(msgs, t6), null);
+    });
+    await test('5 different messages in 5m → no burst', () => {
+        const msgs = [0, 1, 2, 3, 4].map(i => ({ k: `K${i}`, c: 'c1', m: `m${i}`, t: t6 - i * 1000, e: false }));
+        assert.strictEqual(antispam.findRapidDuplicateBurst(msgs, t6), null);
+    });
+
     // Single channel: the channel trigger can't fire, the mention trigger must.
     const w11 = makeWorld();
     w11.join('rapid', Date.now());
@@ -223,6 +244,27 @@ const IMG = [{ name: 'bonus.png', size: 12345, contentType: 'image/png' }];
         assert.strictEqual(r, true);
         assert.strictEqual(w12.bans.length, 0);
         assert.strictEqual(w12.timeouts.length, 1);
+    });
+
+    // Rapid-duplicate trigger: 5 identical in ONE channel, no @everyone,
+    // under the 5-channel bar — the channel trigger can't fire, so the
+    // 5-minute duplicate count must catch it.
+    const w11b = makeWorld();
+    w11b.join('dupstorm', Date.now());
+    await test('fresh joiner: 5 identical in ONE channel within 5m → ban (rapid duplicate trigger)', async () => {
+        let r = false;
+        for (let i = 1; i <= 5; i++) r = await antispam.handleAntispamMessage(w11b.client, w11b.msg('dupstorm', 'JOIN MY SERVER free codes', 'c1'));
+        assert.strictEqual(r, true, '5 identical in 5m triggers without @everyone or 5 channels');
+        assert.strictEqual(w11b.bans.length, 1);
+    });
+    const w12b = makeWorld();
+    w12b.join('dupstormvet', Date.now() - 8 * DAY);
+    await test('veteran: 5 identical in ONE channel within 5m → timeout (rapid duplicate trigger)', async () => {
+        let r = false;
+        for (let i = 1; i <= 5; i++) r = await antispam.handleAntispamMessage(w12b.client, w12b.msg('dupstormvet', 'JOIN MY SERVER free codes', 'c1'));
+        assert.strictEqual(r, true);
+        assert.strictEqual(w12b.bans.length, 0);
+        assert.strictEqual(w12b.timeouts.length, 1);
     });
 
     // Longer tenure → timeout + purge + #general, no ban.

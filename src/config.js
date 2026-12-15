@@ -47,6 +47,8 @@ const ANTISPAM_WINDOW_MS = 60 * 60 * 1000;            // 1-hour sliding window
 const ANTISPAM_CHANNEL_THRESHOLD = 4;                 // trigger at MORE THAN this many distinct channels (i.e. 5+)
 const ANTISPAM_MENTION_WINDOW_MS = 5 * 60 * 1000;     // 5-minute window for the @everyone rate-limit trigger
 const ANTISPAM_MENTION_COUNT = 5;                     // @everyone mentions in that window that confirm spam (when all identical)
+const ANTISPAM_DUP_WINDOW_MS = 5 * 60 * 1000;         // 5-minute window for the rapid-duplicate trigger (owner 2026-12-15: "duplicate burst - also within 5m")
+const ANTISPAM_DUP_COUNT = 5;                         // identical messages in that window that confirm a rapid-duplicate burst (any channel count)
 const ANTISPAM_NEWBIE_DAYS = 7;                       // joined within this many days → ban branch
 const ANTISPAM_TIMEOUT_DAYS = 7;                      // timeout length for the longer-tenure branch
 const ANTISPAM_MIN_MESSAGE_LEN = 5;                   // text-only messages shorter than this are not tracked (false-positive guard); messages with attachments always are
@@ -453,6 +455,8 @@ module.exports = {
     ANTISPAM_CHANNEL_THRESHOLD,
     ANTISPAM_MENTION_WINDOW_MS,
     ANTISPAM_MENTION_COUNT,
+    ANTISPAM_DUP_WINDOW_MS,
+    ANTISPAM_DUP_COUNT,
     ANTISPAM_NEWBIE_DAYS,
     ANTISPAM_TIMEOUT_DAYS,
     ANTISPAM_MIN_MESSAGE_LEN,
