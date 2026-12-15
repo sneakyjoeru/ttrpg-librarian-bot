@@ -10,6 +10,11 @@
 //   images ARE the message. The identical-message requirement is mandatory:
 //   a user typing different messages in 5 channels is never touched.
 //
+//   A faster second trigger (owner, 2026-12-15): @everyone mentioned 5 times
+//   within 5 minutes — Discord rate-limits repeated @everyone pings, so this
+//   is a strong spam signal — AND every message in that window is identical.
+//   Catches a rapid identical-post storm before the 5-channel / 1-hour bar.
+//
 //   * joined < ANTISPAM_NEWBIE_DAYS (7) days ago  → BAN (with Discord's 7-day
 //     message purge) + delete every tracked message + report in #modlog with
 //     an @admin ping (repo convention for bans).
@@ -23,9 +28,10 @@
 // ADMIN/DM role (same exemption list as the newbie scanner).
 //
 // State: ./data/antispam.json
-//   { users: { "<guildId>:<userId>": { joinedAt, msgs: [ { k, c, m, t } ],
+//   { users: { "<guildId>:<userId>": { joinedAt, msgs: [ { k, c, m, t, e } ],
 //     status, timedOutUntil?, bannedAt?, updatedAt } } }
-//   k = message key, c = channel id, m = message id, t = timestamp (ms).
+//   k = message key, c = channel id, m = message id, t = timestamp (ms),
+//   e = mentioned @everyone.
 //   msgs is pruned to ANTISPAM_WINDOW_MS on every message and at init.
 //
 // Enable/disable: config.js ANTISPAM_ENABLED (env ANTISPAM_ENABLED=0).
@@ -38,6 +44,8 @@ const {
     ANTISPAM_STATE_PATH,
     ANTISPAM_WINDOW_MS,
     ANTISPAM_CHANNEL_THRESHOLD,
+    ANTISPAM_MENTION_WINDOW_MS,
+    ANTISPAM_MENTION_COUNT,
     ANTISPAM_NEWBIE_DAYS,
     ANTISPAM_TIMEOUT_DAYS,
     ANTISPAM_MIN_MESSAGE_LEN,
@@ -94,6 +102,12 @@ function isTrackable(message) {
     return normalizeContent(message.content).length >= ANTISPAM_MIN_MESSAGE_LEN;
 }
 
+/** True when the message pings @everyone (the rate-limit spam signal). */
+function mentionsEveryone(message) {
+    if (message.mentions?.everyone === true) return true;
+    return /@everyone/i.test(message.content || '');
+}
+
 /**
  * Pure evaluation used by the message flow and by the tests: prune `msgs` to
  * the window ending at `now`, then return the first key posted in more than
@@ -111,6 +125,24 @@ function findDuplicateBurst(msgs, now) {
         if (chans.size > ANTISPAM_CHANNEL_THRESHOLD) return { key: k, channels: chans };
     }
     return null;
+}
+
+/**
+ * Second, faster trigger (owner spec 2026-12-15): @everyone mentioned
+ * ANTISPAM_MENTION_COUNT times within ANTISPAM_MENTION_WINDOW_MS — Discord
+ * rate-limits repeated @everyone pings, so this is a strong spam signal —
+ * AND every message in that window is identical (one shared key). Returns the
+ * burst or null. Complements findDuplicateBurst: it catches rapid bursts that
+ * stay under the 5-channel / 1-hour bar.
+ * @param {{k:string,c:string,m:string,t:number,e:boolean}[]} msgs
+ */
+function findMentionBurst(msgs, now) {
+    const fresh = (msgs || []).filter(m => m.t >= now - ANTISPAM_MENTION_WINDOW_MS);
+    const everyone = fresh.filter(m => m.e);
+    if (everyone.length < ANTISPAM_MENTION_COUNT) return null;
+    const keys = new Set(fresh.map(m => m.k));
+    if (keys.size !== 1) return null; // not all identical → not the spam pattern
+    return { key: fresh[0].k, count: everyone.length, channels: new Set(fresh.map(m => m.c)) };
 }
 
 // ---------------------------------------------------------------------------
@@ -172,7 +204,8 @@ function initAntispam() {
     }
     _save();
     console.log(`[Antispam] Active: same message in >${ANTISPAM_CHANNEL_THRESHOLD} channels / ` +
-        `${ANTISPAM_WINDOW_MS / 3600000}h → ban (<${ANTISPAM_NEWBIE_DAYS}d tenure) or ` +
+        `${ANTISPAM_WINDOW_MS / 3600000}h, or @everyone ${ANTISPAM_MENTION_COUNT}x / ` +
+        `${ANTISPAM_MENTION_WINDOW_MS / 60000}m all-identical → ban (<${ANTISPAM_NEWBIE_DAYS}d tenure) or ` +
         `${ANTISPAM_TIMEOUT_DAYS}d timeout + purge; state pruned (${pruned} stale user(s)).`);
 }
 
@@ -333,18 +366,26 @@ async function _processMessage(client, message, key) {
     }
 
     if (isTrackable(message) && !entry.msgs.some(m => m.m === message.id)) {
-        entry.msgs.push({ k: messageKey(message), c: message.channel.id, m: message.id, t: now });
+        entry.msgs.push({ k: messageKey(message), c: message.channel.id, m: message.id, t: now, e: mentionsEveryone(message) });
     }
     entry.updatedAt = now;
     _save();
 
-    const burst = findDuplicateBurst(entry.msgs, now);
+    // Two triggers, evaluated in order; the faster @everyone rate-limit burst
+    // is checked too so a rapid identical-post storm is caught before the
+    // 5-channel / 1-hour bar is reached.
+    const channelBurst = findDuplicateBurst(entry.msgs, now);
+    const mentionBurst = channelBurst ? null : findMentionBurst(entry.msgs, now);
+    const burst = channelBurst || mentionBurst;
     if (!burst) return false;
 
     const user = message.author;
     const joinedAt = entry.joinedAt || message.member?.joinedTimestamp || now;
     const tenureDays = Math.floor((now - joinedAt) / DAY_MS);
-    const why = `same message posted in ${burst.channels.size} channels within ${ANTISPAM_WINDOW_MS / 3600000}h` +
+    const head = channelBurst
+        ? `same message posted in ${channelBurst.channels.size} channels within ${ANTISPAM_WINDOW_MS / 3600000}h`
+        : `@everyone mentioned ${mentionBurst.count}x within ${ANTISPAM_MENTION_WINDOW_MS / 60000}m and all messages identical (rate-limit spam signal)`;
+    const why = head +
         (tenureDays < ANTISPAM_NEWBIE_DAYS
             ? ` (joined ${tenureDays}d ago)`
             : ` (joined <t:${Math.floor(joinedAt / 1000)}:R>)`);
@@ -377,5 +418,7 @@ module.exports = {
     attachmentSig,
     messageKey,
     isTrackable,
+    mentionsEveryone,
     findDuplicateBurst,
+    findMentionBurst,
 };

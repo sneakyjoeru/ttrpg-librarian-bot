@@ -37,11 +37,16 @@ const NEWBIE_SCANNER_STATE_PATH = './data/newbie-scanner.json';
 // the spambot signature (one ad broadcast across channels, e.g. image-only
 // posts tagged @everyone). Joined < ANTISPAM_NEWBIE_DAYS days ago → ban +
 // purge; longer tenure → purge + timeout + a #general notice tagging the
-// user to secure their account. OPTIONAL: env ANTISPAM_ENABLED=0 turns it off.
+// user to secure their account. A faster second trigger: @everyone mentioned
+// ANTISPAM_MENTION_COUNT times within ANTISPAM_MENTION_WINDOW_MS (Discord
+// rate-limits repeated @everyone pings) while ALL of those messages are
+// identical → same action. OPTIONAL: env ANTISPAM_ENABLED=0 turns it off.
 const ANTISPAM_ENABLED = process.env.ANTISPAM_ENABLED !== '0';
 const ANTISPAM_STATE_PATH = './data/antispam.json';
 const ANTISPAM_WINDOW_MS = 60 * 60 * 1000;            // 1-hour sliding window
 const ANTISPAM_CHANNEL_THRESHOLD = 4;                 // trigger at MORE THAN this many distinct channels (i.e. 5+)
+const ANTISPAM_MENTION_WINDOW_MS = 5 * 60 * 1000;     // 5-minute window for the @everyone rate-limit trigger
+const ANTISPAM_MENTION_COUNT = 5;                     // @everyone mentions in that window that confirm spam (when all identical)
 const ANTISPAM_NEWBIE_DAYS = 7;                       // joined within this many days → ban branch
 const ANTISPAM_TIMEOUT_DAYS = 7;                      // timeout length for the longer-tenure branch
 const ANTISPAM_MIN_MESSAGE_LEN = 5;                   // text-only messages shorter than this are not tracked (false-positive guard); messages with attachments always are
@@ -418,6 +423,8 @@ module.exports = {
     ANTISPAM_STATE_PATH,
     ANTISPAM_WINDOW_MS,
     ANTISPAM_CHANNEL_THRESHOLD,
+    ANTISPAM_MENTION_WINDOW_MS,
+    ANTISPAM_MENTION_COUNT,
     ANTISPAM_NEWBIE_DAYS,
     ANTISPAM_TIMEOUT_DAYS,
     ANTISPAM_MIN_MESSAGE_LEN,

@@ -180,6 +180,51 @@ const IMG = [{ name: 'bonus.png', size: 12345, contentType: 'image/png' }];
         assert.strictEqual(w10.timeouts.length, 1);
     });
 
+    console.log('@everyone rate-limit trigger (pure)');
+    const t5 = Date.now();
+    await test('5 @everyone in 5m, all identical → burst', () => {
+        const msgs = [0, 1, 2, 3, 4].map(i => ({ k: 'K', c: `c${i % 2}`, m: `m${i}`, t: t5 - i * 1000, e: true }));
+        const b = antispam.findMentionBurst(msgs, t5);
+        assert.ok(b && b.count === 5);
+    });
+    await test('4 @everyone in 5m → no burst', () => {
+        const msgs = [0, 1, 2, 3].map(i => ({ k: 'K', c: 'c1', m: `m${i}`, t: t5 - i * 1000, e: true }));
+        assert.strictEqual(antispam.findMentionBurst(msgs, t5), null);
+    });
+    await test('5 @everyone but one differs → no burst (not all identical)', () => {
+        const msgs = [0, 1, 2, 3].map(i => ({ k: 'K', c: 'c1', m: `m${i}`, t: t5 - i * 1000, e: true }));
+        msgs.push({ k: 'OTHER', c: 'c1', m: 'm4', t: t5, e: true });
+        assert.strictEqual(antispam.findMentionBurst(msgs, t5), null);
+    });
+    await test('5 @everyone but one older than 5m → no burst', () => {
+        const msgs = [0, 1, 2, 3].map(i => ({ k: 'K', c: 'c1', m: `m${i}`, t: t5 - i * 1000, e: true }));
+        msgs.push({ k: 'K', c: 'c1', m: 'm4', t: t5 - 6 * 60 * 1000, e: true }); // stale
+        assert.strictEqual(antispam.findMentionBurst(msgs, t5), null);
+    });
+    await test('5 identical but NO @everyone → no burst', () => {
+        const msgs = [0, 1, 2, 3, 4].map(i => ({ k: 'K', c: 'c1', m: `m${i}`, t: t5 - i * 1000, e: false }));
+        assert.strictEqual(antispam.findMentionBurst(msgs, t5), null);
+    });
+
+    // Single channel: the channel trigger can't fire, the mention trigger must.
+    const w11 = makeWorld();
+    w11.join('rapid', Date.now());
+    await test('fresh joiner: 5 identical @everyone in ONE channel within 5m → ban (mention trigger)', async () => {
+        let r = false;
+        for (let i = 1; i <= 5; i++) r = await antispam.handleAntispamMessage(w11.client, w11.msg('rapid', '@everyone', 'c1'));
+        assert.strictEqual(r, true, 'single channel, mention trigger fires on the 5th');
+        assert.strictEqual(w11.bans.length, 1);
+    });
+    const w12 = makeWorld();
+    w12.join('rapidvet', Date.now() - 8 * DAY);
+    await test('veteran: 5 identical @everyone in ONE channel → timeout (mention trigger)', async () => {
+        let r = false;
+        for (let i = 1; i <= 5; i++) r = await antispam.handleAntispamMessage(w12.client, w12.msg('rapidvet', '@everyone', 'c1'));
+        assert.strictEqual(r, true);
+        assert.strictEqual(w12.bans.length, 0);
+        assert.strictEqual(w12.timeouts.length, 1);
+    });
+
     // Longer tenure → timeout + purge + #general, no ban.
     const w3 = makeWorld();
     w3.join('vet', Date.now() - 8 * DAY);
