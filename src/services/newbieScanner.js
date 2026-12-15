@@ -41,6 +41,10 @@ const {
     deepseekApiKey,
     DEEPSEEK_API_URL,
     DEEPSEEK_MODEL,
+    // Google AI Studio (Gemini) decision model
+    geminiApiKey,
+    GEMINI_API_URL,
+    GEMINI_TIMEOUT_MS,
 } = require('../config');
 
 const STATE_PATH = path.resolve(process.cwd(), NEWBIE_SCANNER_STATE_PATH);
@@ -196,20 +200,60 @@ You get ALL messages a member who JUST joined has posted so far (oldest first), 
 Reply with JSON only: {"estonia_connection": true or false, "estonia_evidence": "<quote or empty>", "solicitation": true or false, "reason": "<max 15 words>"}`;
 
 /**
- * DeepSeek review of a newbie's full monitored history.
+ * LLM review of a newbie's full monitored history. The Google AI Studio
+ * decision model (gemini-flash-latest, owner 2026-12-15) judges first when
+ * its key is configured; DeepSeek stays the fallback, so an unset key
+ * restores the old DeepSeek-only path. Either way the rule holds: an LLM —
+ * never keywords alone — reviews ALL monitored messages before any ban.
  * @param {string[]} earlier  texts of the earlier monitored messages, oldest first
  * @param {string}   last     the message under review
  */
 async function confirmWithLLM(earlier, last) {
-    if (!deepseekApiKey) return { ok: false, error: 'no DeepSeek key' };
     const parts = (earlier || []).map((t, i) => `[${i + 1}] ${String(t || '(no text)').slice(0, 1500)}`);
     parts.push(`[${parts.length + 1}] (LAST MESSAGE, under review) ${String(last || '').slice(0, 4000)}`);
+    const userContent = `Messages by this member so far:\n"""\n${parts.join('\n\n')}\n"""`;
+
+    // Google AI Studio decision model first (key in the X-goog-api-key header,
+    // never in the URL). Same JSON contract as the DeepSeek path below.
+    if (geminiApiKey) {
+        try {
+            const geminiResp = await axios.post(GEMINI_API_URL, {
+                contents: [{ role: 'user', parts: [{ text: userContent }] }],
+                systemInstruction: { parts: [{ text: CLASSIFIER_PROMPT }] },
+                generationConfig: {
+                    temperature: 0,
+                    maxOutputTokens: 400,
+                    responseMimeType: 'application/json',
+                },
+            }, {
+                timeout: GEMINI_TIMEOUT_MS,
+                headers: { 'Content-Type': 'application/json', 'X-goog-api-key': geminiApiKey },
+            });
+            const geminiText = geminiResp.data?.candidates?.[0]?.content?.parts
+                ?.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('') || '';
+            const geminiMatch = geminiText.match(/\{[\s\S]*\}/);
+            if (!geminiMatch) throw new Error(`unparseable reply: ${geminiText.slice(0, 120)}`);
+            const parsed = JSON.parse(geminiMatch[0]);
+            console.log('[NewbieScanner] Decision by Gemini decision model (gemini-flash-latest).');
+            return {
+                ok: true,
+                estoniaConnection: parsed.estonia_connection === true,
+                estoniaEvidence: String(parsed.estonia_evidence || '').slice(0, 200),
+                solicitation: parsed.solicitation === true,
+                reason: String(parsed.reason || '').slice(0, 200),
+            };
+        } catch (geminiErr) {
+            console.warn(`[NewbieScanner] Gemini decision failed (${geminiErr.message}); falling back to DeepSeek.`);
+        }
+    }
+
+    if (!deepseekApiKey) return { ok: false, error: 'no DeepSeek key' };
     try {
         const resp = await axios.post(DEEPSEEK_API_URL, {
             model: DEEPSEEK_MODEL,
             messages: [
                 { role: 'system', content: CLASSIFIER_PROMPT },
-                { role: 'user', content: `Messages by this member so far:\n"""\n${parts.join('\n\n')}\n"""` },
+                { role: 'user', content: userContent },
             ],
             temperature: 0,
             max_tokens: 400,

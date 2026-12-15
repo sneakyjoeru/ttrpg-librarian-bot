@@ -187,6 +187,7 @@ let token = '';
 let deepseekApiKey = '';
 let openrouterApiKey = '';
 let braveSearchApiKey = '';
+let geminiApiKey = '';
 if (fs.existsSync(SECRETS_PATH)) {
     const phpCode = fs.readFileSync(SECRETS_PATH, 'utf8');
     const tokenMatch = phpCode.match(/\$token\s*=\s*['"]([^'"]+)['"]/);
@@ -200,6 +201,19 @@ if (fs.existsSync(SECRETS_PATH)) {
     const openrouterMatch = phpCode.match(/\$openrouter_api_key\s*=\s*['"]([^'"]+)['"]/);
     if (openrouterMatch) {
         openrouterApiKey = openrouterMatch[1];
+    }
+    // Google AI Studio API key (Gemini decision model, https://aistudio.google.com).
+    // $gemini_api_key_discord_bots is the "Discord Bots" key (owner 2026-12-15);
+    // $gemini_api_key stays as a generic fallback for other Gemini keys.
+    const geminiDiscordMatch = phpCode.match(/\$gemini_api_key_discord_bots\s*=\s*['"]([^'"]+)['"]/);
+    if (geminiDiscordMatch) {
+        geminiApiKey = geminiDiscordMatch[1];
+    }
+    if (!geminiApiKey) {
+        const geminiMatch = phpCode.match(/\$gemini_api_key\s*=\s*['"]([^'"]+)['"]/);
+        if (geminiMatch) {
+            geminiApiKey = geminiMatch[1];
+        }
     }
     const braveMatch = phpCode.match(/\$brave_search_api_key\s*=\s*['"]([^'"]+)['"]/);
     if (braveMatch) {
@@ -218,6 +232,9 @@ if (!deepseekApiKey && process.env.DEEPSEEK_API_KEY) {
 }
 if (!openrouterApiKey && process.env.OPENROUTER_API_KEY) {
     openrouterApiKey = process.env.OPENROUTER_API_KEY;
+}
+if (!geminiApiKey && process.env.GEMINI_API_KEY) {
+    geminiApiKey = process.env.GEMINI_API_KEY;
 }
 
 const DEEPSEEK_API_URL = process.env.DEEPSEEK_API_URL || 'https://api.deepseek.com/v1/chat/completions';
@@ -241,6 +258,17 @@ const OPENROUTER_MODEL = process.env.OPENROUTER_MODEL || 'z-ai/glm-5.3-flash';
 // an answer ends with finish_reason="length" and no content.
 const OPENROUTER_MAX_TOKENS = parseInt(process.env.OPENROUTER_MAX_TOKENS || '16384', 10);
 const OPENROUTER_TIMEOUT_MS = parseInt(process.env.OPENROUTER_TIMEOUT_MS || '90000', 10);
+
+// Google AI Studio (Gemini) — the DECISION model for moderation decisions
+// (newbie-scanner solicitation review, owner 2026-12-15): a cheap, fast cloud
+// call, never a final answer. gemini-flash-latest via the generateContent
+// endpoint; the key travels in the X-goog-api-key HEADER, never in the URL,
+// so it cannot leak via request logs. Key: $gemini_api_key_discord_bots in
+// secrets_discord.php (fallback $gemini_api_key) or GEMINI_API_KEY env.
+// Skipped automatically when no key is configured.
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-flash-latest';
+const GEMINI_API_URL = process.env.GEMINI_API_URL || `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+const GEMINI_TIMEOUT_MS = parseInt(process.env.GEMINI_TIMEOUT_MS || '15000', 10);
 
 // --- HELP TEXT ---
 const helpText = `**Librarian Bot Functions:**
@@ -482,5 +510,10 @@ module.exports = {
     OPENROUTER_API_URL,
     OPENROUTER_MODEL,
     OPENROUTER_MAX_TOKENS,
-    OPENROUTER_TIMEOUT_MS
+    OPENROUTER_TIMEOUT_MS,
+    // Google AI Studio (Gemini) — decision model
+    GEMINI_MODEL,
+    GEMINI_API_URL,
+    GEMINI_TIMEOUT_MS,
+    geminiApiKey
 };
