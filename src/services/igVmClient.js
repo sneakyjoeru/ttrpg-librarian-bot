@@ -34,6 +34,12 @@ function cfg() {
     };
 }
 
+/** Instagram shortcode (same regex as ig-download.py) — canonical job identity shared with the VM queue. */
+function shortcodeFrom(url) {
+    const m = String(url || '').match(/\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/);
+    return m ? m[1] : String(url || '').replace(/^[\s/]+|[\s/]+$/g, '');
+}
+
 /** True only when the VM fallback is configured AND this guild is one of the allowed (sneakyjoe) guilds. */
 function isAllowedGuild(guildId) {
     const c = cfg();
@@ -50,8 +56,9 @@ async function downloadViaVm(instagramUrl, guildId, opts = {}) {
     if (!isAllowedGuild(guildId)) return null; // hard gate: no network call for any other guild
     const c = cfg();
     const prefix = opts.namePrefix || 'instagram_vm';
+    const shortcode = shortcodeFrom(instagramUrl);
     try {
-        const res = await axios.post(`${c.url}/fetch`, { url: instagramUrl, guild_id: String(guildId) }, {
+        const res = await axios.post(`${c.url}/fetch`, { url: instagramUrl, guild_id: String(guildId), shortcode }, {
             headers: { Authorization: `Bearer ${c.token}`, 'Content-Type': 'application/json' },
             responseType: 'arraybuffer',
             timeout: TIMEOUT_MS,
@@ -72,12 +79,16 @@ async function downloadViaVm(instagramUrl, guildId, opts = {}) {
         // X-Partial-Audio: the video is full-length, only the audio stream was left incomplete (it ends early).
         const partial = String(res.headers['x-partial'] || '') === '1';
         const partialAudio = String(res.headers['x-partial-audio'] || '') === '1';
-        console.log(`[IG-VM] got ${kind} ${buf.length} bytes from the Android VM${partial ? ' (PARTIAL — first segment(s) only)' : partialAudio ? ' (PARTIAL AUDIO — audio ends early)' : ''}`);
+        const vmShortcode = String(res.headers['x-shortcode'] || shortcode || '');
+        const vmCache = String(res.headers['x-cache'] || '');
+        console.log(`[IG-VM] got ${kind} ${buf.length} bytes from the Android VM${partial ? ' (PARTIAL — first segment(s) only)' : partialAudio ? ' (PARTIAL AUDIO — audio ends early)' : ''} [shortcode=${vmShortcode || '?'} cache=${vmCache || 'miss'}]`);
         const att = new AttachmentBuilder(buf, { name: `${prefix}_0.${ext}` });
         const out = [att];
         out.vmKind = kind;
         out.vmPartial = partial;
         out.vmPartialAudio = partialAudio;
+        out.vmShortcode = vmShortcode;
+        out.vmCache = vmCache;
         return out;
     } catch (err) {
         const status = err.response && err.response.status;
@@ -88,4 +99,24 @@ async function downloadViaVm(instagramUrl, guildId, opts = {}) {
     }
 }
 
-module.exports = { isAllowedGuild, downloadViaVm, VM_METHOD, VM_LABEL, isVmMethod };
+/**
+ * Snapshot of the VM's shared shortcode-keyed queue + reuse cache (GET /queue). Best-effort:
+ * returns null when unconfigured, on 404, or on any network/HTTP error — never throws.
+ * @returns {Promise<Object|null>}
+ */
+async function queueStatus() {
+    const c = cfg();
+    if (!c.url || !c.token) return null;
+    try {
+        const res = await axios.get(`${c.url}/queue`, {
+            headers: { Authorization: `Bearer ${c.token}` },
+            timeout: parseInt(process.env.IG_VM_QUEUE_TIMEOUT_MS || '3000', 10),
+            validateStatus: (s) => s === 200,
+        });
+        return res.data && typeof res.data === 'object' ? res.data : null;
+    } catch {
+        return null;
+    }
+}
+
+module.exports = { isAllowedGuild, downloadViaVm, queueStatus, VM_METHOD, VM_LABEL, isVmMethod };

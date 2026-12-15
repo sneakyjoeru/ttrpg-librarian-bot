@@ -191,23 +191,24 @@ def main():
     outdir = os.path.expanduser(sys.argv[2] if len(sys.argv) > 2 else "~/android-vm/media/out")
     os.makedirs(outdir, exist_ok=True)
     os.makedirs(CACHE_DIR, exist_ok=True)
+    # reuse window: stale cache/output copies are trash now; a fresh verified copy of the
+    # same post is served without touching the phone/adb at all (checked before pick_serial/wake)
+    swept = sweep_old(CACHE_DIR) + sweep_old(OUT_DIR)
+    if swept:
+        print("swept %d stale file(s) older than %d min: %s" % (len(swept), CACHE_SECONDS // 60, ", ".join(swept[:5])))
+    hit = cache_lookup(code, outdir)
+    if hit:
+        print("CACHE_HIT %s" % code)
+        print("%s: served from %d-minute cache" % (code, CACHE_SECONDS // 60))
+        print("RESULT %s %d bytes" % (hit, os.path.getsize(hit)))
+        return
+
     if not pick_serial():
         print("ERROR: no phone on adb")
         sys.exit(4)
     if not wake():
         print("ERROR: keyguard locked - unlock the phone")
         sys.exit(4)
-
-    # reuse window: stale cache/output copies are trash now; a fresh verified copy of the
-    # same post is served without touching the app again
-    swept = sweep_old(CACHE_DIR) + sweep_old(OUT_DIR)
-    if swept:
-        print("swept %d stale file(s) older than %d min: %s" % (len(swept), CACHE_SECONDS // 60, ", ".join(swept[:5])))
-    hit = cache_lookup(code, outdir)
-    if hit:
-        print("%s: served from %d-minute cache" % (code, CACHE_SECONDS // 60))
-        print("RESULT %s %d bytes" % (hit, os.path.getsize(hit)))
-        return
 
     url = "https://instagram.com/%s/%s/" % (kind_from(sys.argv[1]), code)
     mid = media_id(code)
