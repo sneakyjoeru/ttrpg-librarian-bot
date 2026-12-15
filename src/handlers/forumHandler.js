@@ -200,7 +200,16 @@ async function fetchViaBrowser(postUrl) {
             // page, which now requires account auth; the playlist feeds
             // yt-dlp's HLS downloader directly, no auth needed. Collect
             // playlist URLs and drop the bare link for the same id.
-            const hlsRegex = new RegExp('https:\\/\\/' + vReddBase + '\\/[a-zA-Z0-9_-]+\\/HLSPlaylist\\.m3u8[a-zA-Z0-9_.\\/?&=%,;,-]*', 'gi');
+            //
+            // Tail charset (owner 2026-12-15, librarian #11): match any char
+            // that is NOT an HTML/whitespace boundary (whitespace, lt, gt,
+            // double-quote, single-quote, backtick) instead of the old narrow
+            // whitelist that truncated a signed URL at the first plus, tilde,
+            // colon, bang, dollar, at, paren or hash. Hex escapes keep the
+            // quote chars and the backtick out of the enclosing template and
+            // string literals; the doubled backslash keeps the whitespace
+            // class through both the template-literal and string parses.
+            const hlsRegex = new RegExp('https:\\/\\/' + vReddBase + '\\/[a-zA-Z0-9_-]+\\/HLSPlaylist\\.m3u8[^\\\\s<>"\\x27\\x60]*', 'gi');
             const hlsIds = new Set();
             const hlsClean = [];
             for (const u of (postHtml.match(hlsRegex) || [])) {

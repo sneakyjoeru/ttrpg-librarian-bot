@@ -96,6 +96,20 @@ assert.deepStrictEqual(case3.videos, [
     'https://v.redd.it/NEW888/' + HLS_DECODED
 ], 'case3: bare kept for legacy video, playlist for new-player video');
 
+// --- case 4: signed playlist whose query holds chars the old whitelist
+// dropped (+ ~ : ! $ @ ( )) — owner 2026-12-15, librarian #11. The old
+// charset truncated the URL at the first '~', so yt-dlp got a partial URL
+// and the host 403ed. The negated-boundary charset keeps the whole query.
+const SPECIAL_SIG = 'HLSPlaylist.m3u8?sig=abc~def+ghi:jkl!mno$pqr(stu)&v=1';
+const specialHtml = `
+<shreddit-post content-href="">
+  <source src="https://v.redd.it/SIG001/${SPECIAL_SIG}">
+</shreddit-post>`;
+const case4 = runExtraction(specialHtml, '/r/test/comments/special01/special/');
+assert.deepStrictEqual(case4.videos, [
+    'https://v.redd.it/SIG001/' + SPECIAL_SIG
+], 'case4: full signed query captured, not truncated at the first special char');
+
 // --- downloadMedia candidate logic (same two lines as the handler) ----------
 function candidatesFor(url, postUrl) {
     const bareVRedd = url.match(new RegExp('^https?:\\/\\/' + _V + '\\/([a-zA-Z0-9_-]+)/?$'));
