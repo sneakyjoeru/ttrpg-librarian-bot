@@ -160,6 +160,26 @@ const IMG = [{ name: 'bonus.png', size: 12345, contentType: 'image/png' }];
         assert.strictEqual(w2.deleted.length, 5);
     });
 
+    // "@everyone tagged multiple times" — the production pattern, text-only.
+    // Must trigger on the 5th message with no delay (instant).
+    const w9 = makeWorld();
+    w9.join('atall', Date.now());
+    await test('fresh joiner: @everyone text-only across 5 channels → ban on the 5th (instant)', async () => {
+        let r = false;
+        for (let i = 1; i <= 5; i++) r = await antispam.handleAntispamMessage(w9.client, w9.msg('atall', '@everyone', `c${i}`));
+        assert.strictEqual(r, true, 'triggers on the 5th message, no delay');
+        assert.strictEqual(w9.bans.length, 1);
+    });
+    const w10 = makeWorld();
+    w10.join('atallvet', Date.now() - 8 * DAY);
+    await test('veteran: @everyone text-only across 5 channels → timeout on the 5th', async () => {
+        let r = false;
+        for (let i = 1; i <= 5; i++) r = await antispam.handleAntispamMessage(w10.client, w10.msg('atallvet', '@everyone', `c${i}`));
+        assert.strictEqual(r, true);
+        assert.strictEqual(w10.bans.length, 0);
+        assert.strictEqual(w10.timeouts.length, 1);
+    });
+
     // Longer tenure → timeout + purge + #general, no ban.
     const w3 = makeWorld();
     w3.join('vet', Date.now() - 8 * DAY);
