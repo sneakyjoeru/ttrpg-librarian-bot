@@ -64,6 +64,7 @@ const { handleReactionAdd, handleReactionRemove } = require('./src/handlers/reac
 const { inFlightMessages } = require('./src/utils/inFlightTracker');
 const watchdog = require('./src/utils/watchdog');
 const newbieScanner = require('./src/services/newbieScanner');
+const antispam = require('./src/services/antispam');
 
 // Process boot timestamp: a message created AFTER this process started can
 // never be "abandoned"/"missed" from a previous session — the live handler
@@ -222,6 +223,12 @@ client.once(Events.ClientReady, async () => {
     newbieScanner.initNewbieScanner(client).catch(err => {
         console.warn('[NewbieScanner] init failed:', err.message);
     });
+
+    // Antispam (cross-channel duplicate-message rule): prune stale state and
+    // log the active configuration. No catch-up needed — the window is 1 hour.
+    try { antispam.initAntispam(); } catch (err) {
+        console.warn('[Antispam] init failed:', err.message);
+    }
 
     // Catch up on missed Instagram links posted during the downtime window.
     catchUpMissedInstagramLinks().catch(err => {

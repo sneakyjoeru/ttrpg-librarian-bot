@@ -11,6 +11,7 @@ const { handleForumMessage, FORUM_URL_REGEX } = require('./forumHandler');
 const { handleRagQuery } = require('../services/rag');
 const { resolveYoutubeVideoId, handleYoutubeSummary, extractYoutubeVideoId } = require('../services/youtubeSummary');
 const { handleNewbieMessage } = require('../services/newbieScanner');
+const { handleAntispamMessage } = require('../services/antispam');
 const { runCommandStream } = require('../utils/shell');
 const { parseRebuildProgressLine } = require('../utils/rebuildProgress');
 const { isMessageTiedToUser, removeTrackedMessage } = require('../utils/messageTracker');
@@ -58,6 +59,12 @@ async function _handleMessageCreateInner(client, message) {
     // Runs first: a newbie banned for solicitation must not get any other
     // processing (media reposts, LLM replies) for that message.
     if (await handleNewbieMessage(client, message)) return;
+
+    // --- Antispam: same message in >4 channels within an hour (owner spec
+    // 2026-12-15, see src/services/antispam.js). Runs after the newbie
+    // scanner so a solicitation ban takes precedence; applies to every member
+    // (fresh joiners are banned, longer-tenure accounts are timed out).
+    if (await handleAntispamMessage(client, message)) return;
 
     // --- /delete text command ---
     const deleteRegex = /^\/delete(?:\s+message)?(?:\s+(\d+))?$/i;

@@ -30,6 +30,22 @@ const NEWBIE_SCANNER_GUILD_IDS = (process.env.NEWBIE_SCANNER_GUILD_IDS || SERVER
 const NEWBIE_SCANNER_MAX_MESSAGES = 15;               // first N messages of a newbie are checked
 const NEWBIE_SCANNER_STATE_PATH = './data/newbie-scanner.json';
 
+// --- ANTISPAM (cross-channel duplicate-message rule) ---
+// src/services/antispam.js (owner spec 2026-12-15). A member who posts the
+// SAME message — same normalized text AND same attachment set — in more than
+// ANTISPAM_CHANNEL_THRESHOLD distinct channels within ANTISPAM_WINDOW_MS is
+// the spambot signature (one ad broadcast across channels, e.g. image-only
+// posts tagged @everyone). Joined < ANTISPAM_NEWBIE_DAYS days ago → ban +
+// purge; longer tenure → purge + timeout + a #general notice tagging the
+// user to secure their account. OPTIONAL: env ANTISPAM_ENABLED=0 turns it off.
+const ANTISPAM_ENABLED = process.env.ANTISPAM_ENABLED !== '0';
+const ANTISPAM_STATE_PATH = './data/antispam.json';
+const ANTISPAM_WINDOW_MS = 60 * 60 * 1000;            // 1-hour sliding window
+const ANTISPAM_CHANNEL_THRESHOLD = 4;                 // trigger at MORE THAN this many distinct channels (i.e. 5+)
+const ANTISPAM_NEWBIE_DAYS = 7;                       // joined within this many days → ban branch
+const ANTISPAM_TIMEOUT_DAYS = 7;                      // timeout length for the longer-tenure branch
+const ANTISPAM_MIN_MESSAGE_LEN = 5;                   // text-only messages shorter than this are not tracked (false-positive guard); messages with attachments always are
+
 // Ollama runs as a Docker container on the N150 host. The librarian bot also
 // runs in a container and is attached to the shared `ollama_default` network
 // (see rebuild-run.sh), so it reaches it by container name, NOT localhost
@@ -398,6 +414,13 @@ module.exports = {
     NEWBIE_SCANNER_GUILD_IDS,
     NEWBIE_SCANNER_MAX_MESSAGES,
     NEWBIE_SCANNER_STATE_PATH,
+    ANTISPAM_ENABLED,
+    ANTISPAM_STATE_PATH,
+    ANTISPAM_WINDOW_MS,
+    ANTISPAM_CHANNEL_THRESHOLD,
+    ANTISPAM_NEWBIE_DAYS,
+    ANTISPAM_TIMEOUT_DAYS,
+    ANTISPAM_MIN_MESSAGE_LEN,
     OLLAMA_URL,
     OLLAMA_MODEL,
     TIMEZONE,

@@ -1,0 +1,241 @@
+// Test: antispam cross-channel duplicate-message rule (owner spec 2026-12-15).
+// Covers: message identity (text + attachments), the 1-hour window, the >4
+// channel threshold, the fresh-joiner ban branch and the longer-tenure
+// timeout + #general branch, exemptions, re-dispatch dedup and state.
+//
+// Offline. Run: node tests/test_antispam.js
+//   or inside the container: docker exec librarian-bot node tests/test_antispam.js
+'use strict';
+const assert = require('assert');
+const os = require('os');
+const fs = require('fs');
+const path = require('path');
+
+process.env.DISCORD_TOKEN = process.env.DISCORD_TOKEN || 'test_token';
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'antispam-'));
+const cwd = process.cwd();
+process.chdir(tmp); // state file goes to <tmp>/data/antispam.json
+const cfg = require(path.join(__dirname, '..', 'src', 'config'));
+const antispam = require(path.join(__dirname, '..', 'src', 'services', 'antispam'));
+
+const DAY = 24 * 60 * 60 * 1000;
+let passed = 0, failed = 0;
+async function test(name, fn) {
+    try { await fn(); console.log(`  \u2713 ${name}`); passed++; }
+    catch (e) { console.log(`  \u2717 ${name}: ${e.message}`); failed++; }
+}
+
+// --- fake Discord -----------------------------------------------------------
+const G = cfg.SERVER_ID;
+function makeWorld() {
+    const world = { bans: [], timeouts: [], deleted: [], modlog: [], general: [], members: {} };
+    const channel = (id) => ({
+        id,
+        messages: { delete: async (mid) => { world.deleted.push({ ch: id, mid }); } },
+        send: async (payload) => {
+            if (id === cfg.MODLOG_CHANNEL_ID) world.modlog.push(payload);
+            else world.general.push(payload);
+        },
+    });
+    world.client = { channels: { fetch: async (id) => channel(id) } };
+    world.guild = {
+        id: G,
+        members: {
+            ban: async (uid, opts) => { world.bans.push({ uid, opts }); },
+            fetch: async (uid) => world.members[uid] || null,
+        },
+    };
+    world.join = (uid, joinedTs, opts = {}) => {
+        const m = {
+            id: uid,
+            joinedTimestamp: joinedTs,
+            permissions: { has: () => !!opts.admin },
+            roles: { cache: new Map() },
+            timeout: async (ms, reason) => { world.timeouts.push({ uid, ms, reason }); },
+        };
+        world.members[uid] = m;
+        return m;
+    };
+    let n = 0;
+    world.msg = (uid, content, channelId, attachments) => ({
+        id: `m${++n}`, content, url: `https://discord.com/x/${n}`, webhookId: null,
+        author: { id: uid, bot: false, tag: `user${uid}`, username: `user${uid}` },
+        member: world.members[uid] || null,
+        guild: world.guild,
+        channel: { id: channelId || 'c1' },
+        attachments: attachments || null,
+    });
+    return world;
+}
+
+const IMG = [{ name: 'bonus.png', size: 12345, contentType: 'image/png' }];
+
+(async () => {
+    console.log('message identity');
+    await test('normalizeContent lower-cases and collapses whitespace', () => {
+        assert.strictEqual(antispam.normalizeContent('Hello   World!'), 'hello world!');
+        assert.strictEqual(antispam.normalizeContent('  a\tb\n c '), 'a b c');
+    });
+    await test('attachmentSig is order-independent over name:size:type', () => {
+        const a = antispam.attachmentSig({ attachments: [{ name: 'x.png', size: 5, contentType: 'image/png' }, { name: 'y.png', size: 6, contentType: 'image/png' }] });
+        const b = antispam.attachmentSig({ attachments: [{ name: 'y.png', size: 6, contentType: 'image/png' }, { name: 'x.png', size: 5, contentType: 'image/png' }] });
+        assert.strictEqual(a, b);
+        assert.strictEqual(antispam.attachmentSig({ attachments: null }), '');
+        assert.strictEqual(antispam.attachmentSig({ attachments: [] }), '');
+    });
+    await test('messageKey separates text and attachments', () => {
+        const k1 = antispam.messageKey({ content: '@everyone', attachments: IMG });
+        const k2 = antispam.messageKey({ content: '@everyone', attachments: IMG });
+        const k3 = antispam.messageKey({ content: '@everyone', attachments: [{ name: 'other.png', size: 999, contentType: 'image/png' }] });
+        const k4 = antispam.messageKey({ content: '@HERE', attachments: IMG });
+        assert.strictEqual(k1, k2);
+        assert.notStrictEqual(k1, k3, 'different attachment set is a different message');
+        assert.notStrictEqual(k1, k4, 'different text is a different message');
+    });
+    await test('isTrackable: attachments always, short text never', () => {
+        assert.strictEqual(antispam.isTrackable({ content: '', attachments: IMG }), true);
+        assert.strictEqual(antispam.isTrackable({ content: 'ok', attachments: null }), false);
+        assert.strictEqual(antispam.isTrackable({ content: 'hello there', attachments: null }), true);
+    });
+
+    console.log('window + threshold (pure)');
+    const now = Date.now();
+    await test('4 channels in window → no burst', () => {
+        const msgs = ['c1', 'c2', 'c3', 'c4'].map((c, i) => ({ k: 'K', c, m: `m${i}`, t: now - i * 1000 }));
+        assert.strictEqual(antispam.findDuplicateBurst(msgs, now), null);
+    });
+    await test('5 channels in window → burst', () => {
+        const msgs = ['c1', 'c2', 'c3', 'c4', 'c5'].map((c, i) => ({ k: 'K', c, m: `m${i}`, t: now - i * 1000 }));
+        const b = antispam.findDuplicateBurst(msgs, now);
+        assert.ok(b && b.key === 'K' && b.channels.size === 5);
+    });
+    await test('same message twice in one channel counts once', () => {
+        const msgs = [
+            { k: 'K', c: 'c1', m: 'm1', t: now }, { k: 'K', c: 'c1', m: 'm2', t: now - 10 },
+            { k: 'K', c: 'c2', m: 'm3', t: now - 20 }, { k: 'K', c: 'c3', m: 'm4', t: now - 30 },
+            { k: 'K', c: 'c4', m: 'm5', t: now - 40 },
+        ];
+        assert.strictEqual(antispam.findDuplicateBurst(msgs, now), null, '4 distinct channels');
+    });
+    await test('entries older than the window are pruned', () => {
+        const msgs = [
+            { k: 'K', c: 'c1', m: 'm1', t: now - 2 * 3600 * 1000 }, // stale
+            { k: 'K', c: 'c2', m: 'm2', t: now - 1000 },
+            { k: 'K', c: 'c3', m: 'm3', t: now - 2000 },
+            { k: 'K', c: 'c4', m: 'm4', t: now - 3000 },
+            { k: 'K', c: 'c5', m: 'm5', t: now - 4000 },
+        ];
+        assert.strictEqual(antispam.findDuplicateBurst(msgs, now), null, 'only 4 fresh channels remain');
+    });
+
+    console.log('message flow');
+    // Fresh joiner, identical TEXT across 5 channels → ban.
+    const w1 = makeWorld();
+    w1.join('fresh', Date.now());
+    await test('fresh joiner: 4 identical → no action', async () => {
+        for (let i = 1; i <= 4; i++) assert.strictEqual(await antispam.handleAntispamMessage(w1.client, w1.msg('fresh', 'JOIN MY SERVER free codes', `c${i}`)), false);
+        assert.strictEqual(w1.bans.length, 0);
+    });
+    await test('fresh joiner: 5th identical channel → ban + purge + modlog', async () => {
+        assert.strictEqual(await antispam.handleAntispamMessage(w1.client, w1.msg('fresh', 'JOIN MY SERVER free codes', 'c5')), true);
+        assert.strictEqual(w1.bans.length, 1);
+        assert.strictEqual(w1.bans[0].uid, 'fresh');
+        assert.strictEqual(w1.bans[0].opts.deleteMessageSeconds, 604800);
+        assert.strictEqual(w1.deleted.length, 5);
+        assert.ok(w1.modlog[0].content.startsWith(`<@&${cfg.ADMIN_ROLE_ID}>`), 'modlog pings admins');
+    });
+    await test('after ban, further messages are ignored', async () => {
+        assert.strictEqual(await antispam.handleAntispamMessage(w1.client, w1.msg('fresh', 'JOIN MY SERVER free codes', 'c6')), false);
+        assert.strictEqual(w1.bans.length, 1);
+    });
+
+    // Fresh joiner, IMAGE-ONLY spam (the production pattern) → ban.
+    const w2 = makeWorld();
+    w2.join('imgs', Date.now());
+    await test('fresh joiner: image-only @everyone spam across 5 channels → ban', async () => {
+        let r = false;
+        for (let i = 1; i <= 5; i++) r = await antispam.handleAntispamMessage(w2.client, w2.msg('imgs', '@everyone', `c${i}`, IMG));
+        assert.strictEqual(r, true);
+        assert.strictEqual(w2.bans.length, 1);
+        assert.strictEqual(w2.deleted.length, 5);
+    });
+
+    // Longer tenure → timeout + purge + #general, no ban.
+    const w3 = makeWorld();
+    w3.join('vet', Date.now() - 8 * DAY);
+    await test('veteran: 5 identical → timeout(7d) + purge + #general tag, no ban', async () => {
+        let r = false;
+        for (let i = 1; i <= 5; i++) r = await antispam.handleAntispamMessage(w3.client, w3.msg('vet', 'same ad text here', `c${i}`));
+        assert.strictEqual(r, true);
+        assert.strictEqual(w3.bans.length, 0, 'veteran is not banned');
+        assert.strictEqual(w3.timeouts.length, 1);
+        assert.strictEqual(w3.timeouts[0].uid, 'vet');
+        assert.strictEqual(w3.timeouts[0].ms, 7 * DAY);
+        assert.strictEqual(w3.deleted.length, 5);
+        const post = w3.general[w3.general.length - 1];
+        assert.ok(post.content.includes('<@vet>'), 'general post tags the user');
+        assert.ok(post.content.includes('Spam caught'), 'general post announces the catch');
+        assert.ok(post.content.includes('two-factor'), 'general post asks them to fix security');
+        assert.deepStrictEqual(post.allowedMentions.users, ['vet']);
+    });
+    await test('after timeout, messages inside the window are ignored', async () => {
+        assert.strictEqual(await antispam.handleAntispamMessage(w3.client, w3.msg('vet', 'same ad text here', 'c6')), false);
+        assert.strictEqual(w3.timeouts.length, 1);
+    });
+
+    // No trigger cases.
+    const w4 = makeWorld();
+    w4.join('calm', Date.now());
+    await test('5 DIFFERENT messages across 5 channels → no action', async () => {
+        for (let i = 1; i <= 5; i++) assert.strictEqual(await antispam.handleAntispamMessage(w4.client, w4.msg('calm', `message number ${i} about dice`, `c${i}`)), false);
+        assert.strictEqual(w4.bans.length, 0);
+        assert.strictEqual(w4.timeouts.length, 0);
+    });
+    const w5 = makeWorld();
+    w5.join('short', Date.now());
+    await test('short text-only ("ok") across 5 channels → not tracked, no action', async () => {
+        for (let i = 1; i <= 5; i++) assert.strictEqual(await antispam.handleAntispamMessage(w5.client, w5.msg('short', 'ok', `c${i}`)), false);
+        assert.strictEqual(w5.bans.length, 0);
+    });
+    const w6 = makeWorld();
+    w6.join('boss', Date.now(), { admin: true });
+    await test('exempt admin is never actioned', async () => {
+        for (let i = 1; i <= 5; i++) assert.strictEqual(await antispam.handleAntispamMessage(w6.client, w6.msg('boss', 'same ad text here', `c${i}`)), false);
+        assert.strictEqual(w6.bans.length, 0);
+        assert.strictEqual(w6.timeouts.length, 0);
+    });
+    const w7 = makeWorld();
+    w7.join('hook', Date.now());
+    await test('webhook + bot messages are ignored', async () => {
+        const wm = w7.msg('hook', 'same ad text here', 'c1'); wm.webhookId = 'w1';
+        assert.strictEqual(await antispam.handleAntispamMessage(w7.client, wm), false);
+        const bm = w7.msg('hook', 'same ad text here', 'c1'); bm.author.bot = true;
+        assert.strictEqual(await antispam.handleAntispamMessage(w7.client, bm), false);
+        assert.strictEqual(w7.bans.length, 0);
+    });
+
+    // Re-dispatch dedup.
+    const w8 = makeWorld();
+    w8.join('replay', Date.now());
+    await test('re-dispatched message id is not double-counted', async () => {
+        const m1 = w8.msg('replay', 'dup ad text', 'c1');
+        await antispam.handleAntispamMessage(w8.client, m1);
+        await antispam.handleAntispamMessage(w8.client, m1); // same object again
+        for (let i = 2; i <= 5; i++) await antispam.handleAntispamMessage(w8.client, w8.msg('replay', 'dup ad text', `c${i}`));
+        assert.strictEqual(w8.bans.length, 1);
+        assert.strictEqual(w8.deleted.length, 5, 'c1 counted once despite two dispatches');
+    });
+
+    await test('state persisted to data/antispam.json', () => {
+        const st = JSON.parse(fs.readFileSync(path.join(tmp, 'data', 'antispam.json'), 'utf8'));
+        assert.strictEqual(st.users[`${G}:fresh`].status, 'banned');
+        assert.strictEqual(st.users[`${G}:vet`].status, 'timedout');
+        assert.ok(st.users[`${G}:vet`].timedOutUntil > Date.now());
+        assert.strictEqual(st.users[`${G}:fresh`].msgs.length, 0, 'msgs cleared after ban');
+    });
+
+    process.chdir(cwd);
+    fs.rmSync(tmp, { recursive: true, force: true });
+    console.log(`\n=== ${passed}/${passed + failed} passed ===`);
+    process.exit(failed === 0 ? 0 : 1);
+})();
