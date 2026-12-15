@@ -73,6 +73,9 @@ const {
     GEMINI_MODEL,
     GEMINI_TIMEOUT_MS,
     geminiApiKey,
+    deepseekApiKey,
+    DEEPSEEK_API_URL,
+    DEEPSEEK_MODEL,
     OLLAMA_URL,
     OLLAMA_MODEL,
 } = require('../config');
@@ -284,9 +287,34 @@ async function _askDecisionModel(prompt) {
                 : '';
             const m = content.match(/\{[\s\S]*\}/);
             if (m) return { parsed: JSON.parse(m[0]), backend: 'gemini' };
-            console.warn(`[Antispam] Gemini returned no parsable JSON (content: "${content.slice(0, 80)}"); falling back to the local model.`);
+            console.warn(`[Antispam] Gemini returned no parsable JSON (content: "${content.slice(0, 80)}"); falling back to DeepSeek.`);
         } catch (err) {
-            console.warn(`[Antispam] Gemini decision failed (${err.message}); falling back to the local model.`);
+            console.warn(`[Antispam] Gemini decision failed (${err.message}); falling back to DeepSeek.`);
+        }
+    }
+    // Owner 2026-12-15: "Fallback with deepseek api if google unavailable".
+    if (deepseekApiKey) {
+        try {
+            const resp = await axios.post(DEEPSEEK_API_URL, {
+                model: DEEPSEEK_MODEL,
+                messages: [
+                    { role: 'system', content: 'You are a moderation classifier. Reply with JSON only: {"spam": true or false, "reason": "<max 15 words>"}' },
+                    { role: 'user', content: prompt },
+                ],
+                temperature: 0.1,
+                max_tokens: 200,
+                stream: false,
+                response_format: { type: 'json_object' },
+            }, {
+                timeout: GEMINI_TIMEOUT_MS,
+                headers: { Authorization: `Bearer ${deepseekApiKey}`, 'Content-Type': 'application/json' },
+            });
+            const content = resp.data?.choices?.[0]?.message?.content || '';
+            const m = content.match(/\{[\s\S]*\}/);
+            if (m) return { parsed: JSON.parse(m[0]), backend: 'deepseek' };
+            console.warn(`[Antispam] DeepSeek returned no parsable JSON; falling back to the local model.`);
+        } catch (err) {
+            console.warn(`[Antispam] DeepSeek decision failed (${err.message}); falling back to the local model.`);
         }
     }
     try {
@@ -417,7 +445,7 @@ async function resumePendingAntispam(client) {
                 if (guild) {
                     await _postModlog(client,
                         `⚠️ **Antispam: pending ${p.action} ABANDONED** for ${p.tag || p.userId} (\`${p.userId}\`) after 24 h.\n` +
-                        `Reason: ${p.why}\nCheck the bot's permissions (Ban Members / Moderate Members, role hierarchy).`, true);
+                        `Reason: ${p.why}\nCheck the bot's permissions (Ban Members / Moderate Members, role hierarchy).`, true, guild);
                 }
             } catch (_) { /* modlog best-effort */ }
             continue;
@@ -449,7 +477,7 @@ async function resumePendingAntispam(client) {
         dirty = true;
         await _postModlog(client,
             `✅ **Antispam ${p.action} completed after retry** for ${p.tag || p.userId} (\`${p.userId}\`)\n` +
-            `Reason: ${p.why}`, true);
+            `Reason: ${p.why}`, true, guild);
     }
     if (dirty) _save();
 }
@@ -493,12 +521,21 @@ async function _deleteTracked(client, msgs, key, windowStart) {
     return deleted;
 }
 
-async function _postModlog(client, content, pingAdmins) {
+/**
+ * Modlog report. Owner 2026-12-15: moderation alerts reach the ADMIN role and
+ * the server OWNER; the spammer is tagged in #general when timed out (below).
+ * @param {object} [guild] - the guild, for the owner mention
+ */
+async function _postModlog(client, content, pingAdmins, guild) {
     try {
         const ch = await client.channels.fetch(MODLOG_CHANNEL_ID);
+        const ownerPing = guild && guild.ownerId ? `<@${guild.ownerId}> ` : '';
         await ch.send({
-            content: (pingAdmins && ADMIN_ROLE_ID ? `<@&${ADMIN_ROLE_ID}> ` : '') + content,
-            allowedMentions: { roles: pingAdmins && ADMIN_ROLE_ID ? [ADMIN_ROLE_ID] : [], users: [] },
+            content: (pingAdmins && ADMIN_ROLE_ID ? `<@&${ADMIN_ROLE_ID}> ` : '') + ownerPing + content,
+            allowedMentions: {
+                roles: pingAdmins && ADMIN_ROLE_ID ? [ADMIN_ROLE_ID] : [],
+                users: guild && guild.ownerId ? [guild.ownerId] : [],
+            },
         });
     } catch (err) {
         console.warn('[Antispam] modlog post failed:', err.message);
@@ -526,13 +563,13 @@ async function _banAndPurge(client, message, entry, why, burst) {
             `🚫 **Antispam ban** ${user.tag} (<@${user.id}>, \`${user.id}\`)\n` +
             `Reason: ${why}\n` +
             `Joined <t:${Math.floor((entry.joinedAt || Date.now()) / 1000)}:R>. Messages removed: ${deleted}/${total}.\n` +
-            _quote((message.content || '') + _attachmentNote(message)), true);
+            _quote((message.content || '') + _attachmentNote(message)), true, message.guild);
     } else {
         await _postModlog(client,
             `⚠️ **Antispam: ban FAILED** for ${user.tag} (<@${user.id}>, \`${user.id}\`)\n` +
             `Reason: ${why}\nError: ${banError}\n` +
             `The bot needs the **Ban Members** permission (role above the target). ` +
-            `Retrying every ${Math.round(PENDING_RETRY_MS / 60000)} min for up to 24 h, then abandoning.`, true);
+            `Retrying every ${Math.round(PENDING_RETRY_MS / 60000)} min for up to 24 h, then abandoning.`, true, message.guild);
     }
     return { ok: banned, error: banError, deleted, total };
 }
@@ -578,6 +615,15 @@ async function _timeoutAndPurge(client, message, entry, why, burst) {
     } catch (err) {
         console.warn('[Antispam] #general post failed:', err.message);
     }
+    // Alert the admin role + server owner on every timeout action (owner
+    // 2026-12-15: "mentioned spammer if timed out, and admin,owner").
+    await _postModlog(client,
+        `${timedOut ? '⏱️' : '⚠️'} **Antispam ${timedOut ? 'timeout' : 'timeout FAILED'}** ${user.tag} (<@${user.id}>, \`${user.id}\`)\n` +
+        `Reason: ${why}\nMessages removed: ${deleted}/${total}.` +
+        (timedOut
+            ? ` Timed out for ${ANTISPAM_TIMEOUT_DAYS} days.`
+            : `\nError: ${timeoutError}\nRetrying every ${Math.round(PENDING_RETRY_MS / 60000)} min for up to 24 h, then abandoning.`),
+        true, message.guild);
     return { ok: timedOut, error: timeoutError, deleted, total };
 }
 
@@ -669,16 +715,27 @@ async function _processMessage(client, message, key) {
     }
     if (!burst) return false;
 
+    // Owner 2026-12-15 (#4): @everyone bursts across MORE THAN the channel
+    // threshold go through the decision model — "ban if matches", no certainty
+    // no action. Plain duplicate bursts (and single-channel @everyone bursts,
+    // which the mention rule does not cover) stay deterministic.
+    if (!gated && burst.channels && burst.channels.size > ANTISPAM_CHANNEL_THRESHOLD) {
+        const winStart = now - (burst.windowMs || ANTISPAM_WINDOW_MS);
+        if ((entry.msgs || []).some(m => m.k === burst.key && m.e && m.t >= winStart)) gated = true;
+    }
+
     // Decision-gated triggers need the model's verdict; no certainty, no action.
     // The cooldown caps the metered calls (owner: "think about downsides in cost").
     if (gated) {
-        if (entry.lastDecisionAt && now - entry.lastDecisionAt < DECISION_COOLDOWN_MS) return false;
-        entry.lastDecisionAt = now;
-        _save();
         const text = _stripMentions(message.content || '').trim() ||
             (attachmentSig(message) ? '[attachments]' : '');
         const decision = await classifySpamBurst(text, burst.count || burst.channels.size, burst.channels.size);
         if (!decision) return false; // model unreachable → leave the message alone
+        // The cooldown is only charged for a real verdict, so a model outage
+        // does not silence moderation for the whole cooldown window.
+        if (entry.lastDecisionAt && now - entry.lastDecisionAt < DECISION_COOLDOWN_MS) return false;
+        entry.lastDecisionAt = now;
+        _save();
         if (!decision.spam) {
             console.log(`[Antispam] Burst but the decision model says not spam: ${decision.reason || '(no reason)'} — leaving alone.`);
             return false;

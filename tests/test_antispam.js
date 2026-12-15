@@ -70,6 +70,12 @@ function makeWorld() {
 
 const IMG = [{ name: 'bonus.png', size: 12345, contentType: 'image/png' }];
 
+// Decision-model stub: @everyone bursts and the 2-min fast trigger are
+// decision-gated (owner 2026-12-15). Default = unreachable (null → no action),
+// so deterministic tests stay deterministic; tests that need a verdict set it
+// locally and reset it afterwards.
+antispam._setDecisionFnForTests(async () => null);
+
 (async () => {
     console.log('message identity');
     await test('normalizeContent lower-cases and collapses whitespace', () => {
@@ -129,6 +135,26 @@ const IMG = [{ name: 'bonus.png', size: 12345, contentType: 'image/png' }];
     });
 
     console.log('message flow');
+    await test('decision says NOT spam → no action even on an @everyone burst', async () => {
+        antispam._setDecisionFnForTests(async () => ({ spam: false, reason: 'normal chat', backend: 'test' }));
+        const wns = makeWorld();
+        wns.join('ns', Date.now());
+        let r = false;
+        for (let i = 1; i <= 6; i++) r = await antispam.handleAntispamMessage(wns.client, wns.msg('ns', '@everyone look at this', `c${i}`));
+        assert.strictEqual(r, false, 'no action while the decision model denies spam');
+        assert.strictEqual(wns.bans.length, 0);
+        assert.strictEqual(wns.timeouts.length, 0);
+        antispam._setDecisionFnForTests(async () => ({ spam: true, reason: 'test stub', backend: 'test' }));
+    });
+    await test('decision model unreachable (null) → no action', async () => {
+        antispam._setDecisionFnForTests(async () => null);
+        const wnd = makeWorld();
+        wnd.join('nd', Date.now());
+        let r = false;
+        for (let i = 1; i <= 6; i++) r = await antispam.handleAntispamMessage(wnd.client, wnd.msg('nd', '@everyone look at this', `c${i}`));
+        assert.strictEqual(r, false, 'no certainty, no action');
+        assert.strictEqual(wnd.bans.length, 0);
+    });
     // Fresh joiner, identical TEXT across 5 channels → ban.
     const w1 = makeWorld();
     w1.join('fresh', Date.now());
@@ -152,29 +178,36 @@ const IMG = [{ name: 'bonus.png', size: 12345, contentType: 'image/png' }];
     // Fresh joiner, IMAGE-ONLY spam (the production pattern) → ban.
     const w2 = makeWorld();
     w2.join('imgs', Date.now());
-    await test('fresh joiner: image-only @everyone spam across 5 channels → ban', async () => {
+    await test('fresh joiner: image-only @everyone spam → decision-confirmed ban on the 3rd identical message', async () => {
+        antispam._setDecisionFnForTests(async () => ({ spam: true, reason: 'test stub', backend: 'test' }));
         let r = false;
-        for (let i = 1; i <= 5; i++) r = await antispam.handleAntispamMessage(w2.client, w2.msg('imgs', '@everyone', `c${i}`, IMG));
+        for (let i = 1; i <= 3; i++) r = await antispam.handleAntispamMessage(w2.client, w2.msg('imgs', '@everyone', `c${i}`, IMG));
+        antispam._setDecisionFnForTests(async () => null);
         assert.strictEqual(r, true);
         assert.strictEqual(w2.bans.length, 1);
-        assert.strictEqual(w2.deleted.length, 5);
+        assert.strictEqual(w2.deleted.length, 3);
     });
 
     // "@everyone tagged multiple times" — the production pattern, text-only.
-    // Must trigger on the 5th message with no delay (instant).
+    // Decision-gated: the verdict lands on the 3rd identical message (the
+    // 2-min fast trigger), so the ban is near-instant, not after 5 channels.
     const w9 = makeWorld();
     w9.join('atall', Date.now());
-    await test('fresh joiner: @everyone text-only across 5 channels → ban on the 5th (instant)', async () => {
+    await test('fresh joiner: @everyone text-only → decision-confirmed ban on the 3rd (instant)', async () => {
+        antispam._setDecisionFnForTests(async () => ({ spam: true, reason: 'test stub', backend: 'test' }));
         let r = false;
-        for (let i = 1; i <= 5; i++) r = await antispam.handleAntispamMessage(w9.client, w9.msg('atall', '@everyone', `c${i}`));
-        assert.strictEqual(r, true, 'triggers on the 5th message, no delay');
+        for (let i = 1; i <= 3; i++) r = await antispam.handleAntispamMessage(w9.client, w9.msg('atall', '@everyone', `c${i}`));
+        antispam._setDecisionFnForTests(async () => null);
+        assert.strictEqual(r, true, 'triggers on the 3rd message, no delay');
         assert.strictEqual(w9.bans.length, 1);
     });
     const w10 = makeWorld();
     w10.join('atallvet', Date.now() - 8 * DAY);
-    await test('veteran: @everyone text-only across 5 channels → timeout on the 5th', async () => {
+    await test('veteran: @everyone text-only → decision-confirmed timeout on the 3rd', async () => {
+        antispam._setDecisionFnForTests(async () => ({ spam: true, reason: 'test stub', backend: 'test' }));
         let r = false;
-        for (let i = 1; i <= 5; i++) r = await antispam.handleAntispamMessage(w10.client, w10.msg('atallvet', '@everyone', `c${i}`));
+        for (let i = 1; i <= 3; i++) r = await antispam.handleAntispamMessage(w10.client, w10.msg('atallvet', '@everyone', `c${i}`));
+        antispam._setDecisionFnForTests(async () => null);
         assert.strictEqual(r, true);
         assert.strictEqual(w10.bans.length, 0);
         assert.strictEqual(w10.timeouts.length, 1);

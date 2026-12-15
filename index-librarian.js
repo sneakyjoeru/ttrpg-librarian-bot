@@ -1001,6 +1001,11 @@ async function replayForumLinks() {
     };
 
     let processed = 0;
+    // Entries that did NOT replay (skipped, failed, or channel unavailable)
+    // stay in the manifest for the next run — owner 2026-12-15 (#12): the
+    // manifest used to be renamed away on the first successful pass, dropping
+    // skipped/failed entries from the replay set for good.
+    const remaining = [];
     for (const entry of entries) {
         const url = typeof entry === 'string' ? entry : (entry && entry.url);
         const channelId = (typeof entry === 'object' && entry !== null && entry.channelId) || GENERAL_CHANNEL_ID;
@@ -1008,6 +1013,7 @@ async function replayForumLinks() {
         const isForum = !!url && FORUM_URL_REGEX.test(url);
         if (!ytMatch && !isForum) {
             console.warn('[Replay] Skipping invalid entry:', JSON.stringify(entry));
+            remaining.push(entry);
             continue;
         }
         let channel = guild.channels.cache.get(channelId);
@@ -1016,6 +1022,7 @@ async function replayForumLinks() {
         }
         if (!channel || typeof channel.isTextBased !== 'function' || !channel.isTextBased()) {
             console.warn(`[Replay] Channel ${channelId} not available for ${url}`);
+            remaining.push(entry);
             continue;
         }
 
@@ -1048,10 +1055,19 @@ async function replayForumLinks() {
             processed++;
         } catch (err) {
             console.error(`[Replay] Failed for ${url}:`, err.message);
+            remaining.push(entry);
         }
     }
 
-    if (processed > 0) {
+    if (remaining.length) {
+        // Keep the un-replayed entries so the next restart/replay retries them.
+        try {
+            fs.writeFileSync(replayPath, JSON.stringify(remaining));
+            console.log(`[Replay] Done — ${processed} link(s) replayed; ${remaining.length} kept in the manifest for retry.`);
+        } catch (err) {
+            console.error('[Replay] Could not rewrite manifest:', err.message);
+        }
+    } else if (processed > 0) {
         try {
             fs.renameSync(replayPath, replayPath + '.done-' + Date.now());
             console.log(`[Replay] Done — ${processed} link(s) queued; manifest renamed.`);

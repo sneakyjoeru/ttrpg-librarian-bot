@@ -189,6 +189,7 @@ let token = '';
 let deepseekApiKey = '';
 let braveSearchApiKey = '';
 let geminiApiKey = '';
+let openrouterApiKey = '';
 if (fs.existsSync(SECRETS_PATH)) {
     const phpCode = fs.readFileSync(SECRETS_PATH, 'utf8');
     const tokenMatch = phpCode.match(/\$token\s*=\s*['"]([^'"]+)['"]/);
@@ -198,6 +199,10 @@ if (fs.existsSync(SECRETS_PATH)) {
     const deepseekMatch = phpCode.match(/\$deepseek_api_key\s*=\s*['"]([^'"]+)['"]/);
     if (deepseekMatch) {
         deepseekApiKey = deepseekMatch[1];
+    }
+    const openrouterMatch = phpCode.match(/\$openrouter_api_key\s*=\s*['"]([^'"]+)['"]/);
+    if (openrouterMatch) {
+        openrouterApiKey = openrouterMatch[1];
     }
     // Google AI Studio API key (Gemini decision model, https://aistudio.google.com).
     // $gemini_api_key_discord_bots is the "Discord Bots" key (owner 2026-12-15);
@@ -227,6 +232,9 @@ if (!token) {
 if (!deepseekApiKey && process.env.DEEPSEEK_API_KEY) {
     deepseekApiKey = process.env.DEEPSEEK_API_KEY;
 }
+if (!openrouterApiKey && process.env.OPENROUTER_API_KEY) {
+    openrouterApiKey = process.env.OPENROUTER_API_KEY;
+}
 if (!geminiApiKey && process.env.GEMINI_API_KEY) {
     geminiApiKey = process.env.GEMINI_API_KEY;
 }
@@ -237,6 +245,18 @@ const DEEPSEEK_API_URL = process.env.DEEPSEEK_API_URL || 'https://api.deepseek.c
 // `deepseek-reasoner` are still routed to V4.1-Flash for compatibility but are
 // on their way out — always use the canonical name.
 const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL || 'deepseek-flash';
+
+// Owner 2026-12-15: "Librarian = brain resident gpu model by default, then
+// deepseek/openrouter api, then local." The resident engine is an
+// OpenAI-compatible endpoint on the owner's GPU box; empty = tier disabled
+// (the deploy env sets it). Never hardcode the host in the repo.
+const BRAIN_LLM_API_URL = process.env.BRAIN_LLM_API_URL || '';
+const BRAIN_LLM_MODEL = process.env.BRAIN_LLM_MODEL || 'qwen4-35b-a3b-ud-q4_k_xl';
+const BRAIN_LLM_TIMEOUT_MS = parseInt(process.env.BRAIN_LLM_TIMEOUT_MS || '60000', 10);
+
+// OpenRouter (OpenAI-compatible) — second cloud API tier after DeepSeek.
+const OPENROUTER_API_URL = process.env.OPENROUTER_API_URL || 'https://openrouter.ai/api/v1/chat/completions';
+const OPENROUTER_MODEL = process.env.OPENROUTER_MODEL || 'z-ai/glm-5.3-flash';
 
 // Google AI Studio (Gemini) — the DECISION model for moderation decisions
 // (newbie-scanner solicitation review, owner 2026-12-15): a cheap, fast cloud
@@ -486,6 +506,12 @@ module.exports = {
     deepseekApiKey,
     DEEPSEEK_API_URL,
     DEEPSEEK_MODEL,
+    openrouterApiKey,
+    OPENROUTER_API_URL,
+    OPENROUTER_MODEL,
+    BRAIN_LLM_API_URL,
+    BRAIN_LLM_MODEL,
+    BRAIN_LLM_TIMEOUT_MS,
     braveSearchApiKey,
     // Google AI Studio (Gemini) — decision model
     GEMINI_MODEL,

@@ -3,21 +3,17 @@ const { PermissionFlagsBits } = require('discord.js');
 const { estimateTokens, isHistoryOrAnalysisQuery } = require('../utils/helpers');
 const { consumeQuota, formatDuration } = require('../utils/quota');
 const { searchResults } = require('./brave');
+const { askLLM } = require('./llmChain');
 const {
     helpText,
     botFeaturesGuide,
-    OLLAMA_URL,
-    OLLAMA_MODEL,
     RAG_SEARCH_LIMIT,
     RAG_HISTORY_LIMIT,
     RAG_SEARCH_TIMEOUT,
     RAG_OLLAMA_TIMEOUT,
     RAG_TYPING_INTERVAL,
     DM_ROLE_ID,
-    ADMIN_ROLE_ID,
-    deepseekApiKey,
-    DEEPSEEK_API_URL,
-    DEEPSEEK_MODEL
+    ADMIN_ROLE_ID
 } = require('../config');
 
 const LIBRARIAN_QUIRKS = [
@@ -310,59 +306,23 @@ Answer:`;
             console.log(`[Librarian Bot] Quota OK for user ${message.author.id} (${profile} ${quotaDecision.used}/${quotaDecision.limit} used); local-first, DeepSeek fallback reserved.`);
         }
 
-        // --- LLM PIPELINE (owner 2026-12-15: the LOCAL LLM is the default; the
-        // DeepSeek API is the fallback for when the local engine has no free
-        // slot or fails. Gemini stays decision-model-only; OpenRouter retired.) ---
-        // 1) LOCAL (default): Ollama on the host, single direct attempt.
-        let localOk = false;
-        try {
-            console.log(`[Librarian Bot] Attempting local Ollama query...`);
-            const ollamaResponse = await axios.post(OLLAMA_URL, {
-                model: OLLAMA_MODEL,
-                system: systemMessage,
-                prompt: userPrompt,
-                stream: false,
-                options: {
-                    temperature: 0.85,
-                    num_ctx: 32768,
-                    seed: seed,
-                    stop: ["\n[", "\nUser Question:", "\nRecent Channel Chat History", "\nInternet Search Context:"]
-                }
-            }, { timeout: RAG_OLLAMA_TIMEOUT });
-            answer = ollamaResponse.data.response;
-            localOk = true;
-            console.log(`[Librarian Bot] Local Ollama response retrieved successfully.`);
-        } catch (ollamaErr) {
-            console.warn(`[Librarian Bot] Local Ollama failed (${ollamaErr.message}); trying the DeepSeek fallback.`);
-        }
-
-        // 2) DEEPSEEK fallback — quota-gated so a dead local engine cannot turn
-        //    into unbounded cloud spend.
-        if (!localOk && quotaDecision.allowed && deepseekApiKey) {
-            try {
-                console.log(`[Librarian Bot] Calling DeepSeek API (fallback, model: ${DEEPSEEK_MODEL})...`);
-                const deepseekResponse = await axios.post(DEEPSEEK_API_URL, {
-                    model: DEEPSEEK_MODEL,
-                    messages: [
-                        { role: 'system', content: systemMessage },
-                        { role: 'user', content: userPrompt }
-                    ],
-                    stream: false,
-                    temperature: 0.85
-                }, {
-                    timeout: 30000,
-                    headers: {
-                        'Authorization': `Bearer ${deepseekApiKey}`,
-                        'Content-Type': 'application/json'
-                    }
-                });
-                answer = deepseekResponse.data.choices[0].message.content;
-                console.log(`[Librarian Bot] DeepSeek fallback response retrieved successfully.`);
-            } catch (deepseekErr) {
-                console.warn(`[Librarian Bot] DeepSeek fallback failed: ${deepseekErr.message}`);
-            }
-        } else if (!localOk && quotaDecision.used >= quotaDecision.limit) {
-            console.warn(`[Librarian Bot] Local engine failed and quota is exhausted; no cloud fallback.`);
+        // --- LLM PIPELINE (owner 2026-12-15: "Librarian = brain resident gpu
+        // model by default, then deepseek/openrouter api, then local" — see
+        // src/services/llmChain.js). The cloud tiers are quota-gated. ---
+        const chain = await askLLM({
+            system: systemMessage,
+            user: userPrompt,
+            temperature: 0.85,
+            cloud: quotaDecision.allowed,
+            timeoutMs: RAG_OLLAMA_TIMEOUT,
+            stop: ["\n[", "\nUser Question:", "\nRecent Channel Chat History", "\nInternet Search Context:"],
+            seed,
+        });
+        if (chain) {
+            answer = chain.answer;
+            console.log(`[Librarian Bot] LLM answer via ${chain.backend}.`);
+        } else if (quotaDecision.used >= quotaDecision.limit) {
+            console.warn(`[Librarian Bot] All LLM tiers failed and quota is exhausted; graceful failure.`);
         }
 
         if (!answer) {

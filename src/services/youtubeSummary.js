@@ -1,23 +1,18 @@
 // TL;DW (YouTube video summarization) — ported from heyrobot-discord-bot's tldw
 // pipeline in messageCreate.js. Fetches the video's transcript via yt-dlp
-// (src/services/ytTranscript.js) and summarizes it with the librarian bot's
-// existing DeepSeek-primary / Ollama-fallback LLM pipeline (mirrors rag.js).
-const axios = require('axios');
+// (src/services/ytTranscript.js) and summarizes it through the shared LLM
+// chain (src/services/llmChain.js).
 const { PermissionFlagsBits } = require('discord.js');
 const { getYoutubeTranscript } = require('./ytTranscript');
 const { consumeQuota, formatDuration } = require('../utils/quota');
 const { isLikelyListVideo, parseListRoster, parseStructuredRows, missingRosterItems, formatStructuredList } = require('../utils/youtubeList');
+const { askLLM } = require('./llmChain');
 const {
-    OLLAMA_URL,
-    OLLAMA_MODEL,
     RAG_OLLAMA_TIMEOUT,
     RAG_TYPING_INTERVAL,
     DM_ROLE_ID,
     ADMIN_ROLE_ID,
-    DISCORD_MESSAGE_LIMIT,
-    deepseekApiKey,
-    DEEPSEEK_API_URL,
-    DEEPSEEK_MODEL
+    DISCORD_MESSAGE_LIMIT
 } = require('../config');
 
 const YOUTUBE_LINK_REGEX = /https?:\/\/(?:www\.)?(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=|shorts\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/i;
@@ -70,61 +65,6 @@ Transcript:
 ${transcript}
 
 Summary:`;
-
-// === Local-first LLM order (owner 2026-12-15) ===
-// The librarian runs its LOCAL LLMs by default and falls back to the DeepSeek
-// API only when the local engine has no free slot / fails. OpenRouter and the
-// Gemini LLM provider are retired; Gemini remains decision-model-only.
-const CONTINUE_PROMPT = 'Continue the answer exactly where it stopped. Do not repeat what you already wrote, do not start over, no preamble — just the continuation.';
-
-async function postDeepSeek(messages, maxTokens) {
-    return axios.post(DEEPSEEK_API_URL, {
-        model: DEEPSEEK_MODEL,
-        messages,
-        stream: false,
-        temperature: 0.4,
-        max_tokens: maxTokens
-    }, {
-        timeout: 60000,
-        headers: {
-            'Authorization': `Bearer ${deepseekApiKey}`,
-            'Content-Type': 'application/json'
-        }
-    });
-}
-
-async function queryDeepSeekGuarded(systemMessage, userPrompt) {
-    const messages = [
-        { role: 'system', content: systemMessage },
-        { role: 'user', content: userPrompt }
-    ];
-    const budget = 16384;
-    let response = await postDeepSeek(messages, budget);
-    let choice = (response.data && response.data.choices && response.data.choices[0]) || {};
-    let text = (choice.message && choice.message.content) || '';
-    if (!text) throw new Error(`DeepSeek returned empty response (finish=${choice.finish_reason || 'unknown'})`);
-    let finishReason = choice.finish_reason;
-    let lastChunk = text;
-    let continuation = 0;
-    const maxContinuations = 2;
-    while (finishReason === 'length' && continuation < maxContinuations && text.length < 200000) {
-        continuation += 1;
-        console.warn(`[YouTube Summary] DeepSeek truncated at max_tokens=${budget} — continuing ${continuation}/${maxContinuations}`);
-        messages.push({ role: 'assistant', content: lastChunk });
-        messages.push({ role: 'user', content: CONTINUE_PROMPT });
-        const contResponse = await postDeepSeek(messages, budget);
-        const contChoice = (contResponse.data && contResponse.data.choices && contResponse.data.choices[0]) || {};
-        const contText = (contChoice.message && contChoice.message.content) || '';
-        if (!contText) break;
-        text += contText;
-        lastChunk = contText;
-        finishReason = contChoice.finish_reason;
-    }
-    if (finishReason === 'length') {
-        throw new Error(`DeepSeek answer still truncated after ${continuation} continuation(s) (${text.length} chars)`);
-    }
-    return text;
-}
 
 function extractYoutubeVideoId(text) {
     if (!text) return null;
@@ -193,38 +133,24 @@ function getQuotaDecision(message) {
 async function callLLM(systemMessage, userPrompt, quotaDecision) {
     let quotaExhaustedNotice = null;
 
-    // 1) LOCAL first (owner 2026-12-15: local LLMs by default).
-    try {
-        const ollamaResponse = await axios.post(OLLAMA_URL, {
-            model: OLLAMA_MODEL,
-            system: systemMessage,
-            prompt: userPrompt,
-            stream: false,
-            options: { temperature: 0.4, num_ctx: 32768 }
-        }, { timeout: RAG_OLLAMA_TIMEOUT });
-        const text = ollamaResponse.data.response;
-        if (text && String(text).trim()) return { answer: text, quotaExhaustedNotice };
-        console.warn('[YouTube Summary] Local Ollama returned empty — trying the DeepSeek fallback.');
-    } catch (ollamaErr) {
-        console.warn(`[YouTube Summary] Local Ollama failed (${ollamaErr.message}); trying the DeepSeek fallback.`);
-    }
+    // Owner 2026-12-15: resident GPU engine by default, then deepseek/
+    // openrouter API (quota-gated), then local Ollama — see llmChain.js.
+    const chain = await askLLM({
+        system: systemMessage,
+        user: userPrompt,
+        temperature: 0.4,
+        cloud: quotaDecision.allowed,
+        timeoutMs: RAG_OLLAMA_TIMEOUT,
+    });
+    if (chain) return { answer: chain.answer, quotaExhaustedNotice };
 
-    // 2) DeepSeek fallback — quota-gated so a dead local engine cannot turn
-    //    into unbounded cloud spend.
-    if (quotaDecision.allowed && deepseekApiKey) {
-        try {
-            const answer = await queryDeepSeekGuarded(systemMessage, userPrompt);
-            return { answer, quotaExhaustedNotice };
-        } catch (deepseekErr) {
-            console.warn(`[YouTube Summary] DeepSeek fallback failed: ${deepseekErr.message}`);
-        }
-    } else if (!quotaDecision.allowed && quotaDecision.used >= quotaDecision.limit) {
+    if (!quotaDecision.allowed && quotaDecision.used >= quotaDecision.limit) {
         const inMs = Math.max(0, (quotaDecision.resetAt || 0) - Date.now());
         quotaExhaustedNotice = `*The Librarian mutters that the brighter shelves are dim for now — only the local archives are within reach. (Resets in ${formatDuration(inMs)})*`;
     }
 
-    // Both engines failed — surface the error to the caller's graceful path.
-    throw new Error('LLM unavailable: local engine and DeepSeek fallback both failed');
+    // Every tier failed — surface the error to the caller's graceful path.
+    throw new Error('LLM unavailable: all tiers failed');
 }
 
 async function handleYoutubeSummary(client, message, query, videoId) {
