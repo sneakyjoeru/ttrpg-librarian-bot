@@ -57,6 +57,26 @@ function nameStem(name) {
     return key.length >= 6 ? key.slice(0, Math.max(5, key.length - 2)) : key;
 }
 
+/**
+ * Similarity between two normalized names, 0..1. Token overlap (Jaccard) plus
+ * a stem-prefix bonus for case endings / paraphrases. Used to disambiguate
+ * roster items that share a last-name token (owner 2026-12-15, librarian #9):
+ * a bare 5-char fragment match let "Bob" match "Bobby's blog"; a similarity
+ * floor does not.
+ */
+function nameSimilarity(a, b) {
+    if (!a || !b) return 0;
+    if (a === b) return 1;
+    const ta = new Set(a.split(' ').filter(Boolean));
+    const tb = new Set(b.split(' ').filter(Boolean));
+    let overlap = 0;
+    for (const tok of ta) if (tb.has(tok)) overlap += 1;
+    const jaccard = overlap / (ta.size + tb.size - overlap);
+    const sa = nameStem(a), sb = nameStem(b);
+    const stemBonus = (sa && sb && (sa === sb || sa.startsWith(sb) || sb.startsWith(sa))) ? 0.5 : 0;
+    return Math.max(jaccard, stemBonus);
+}
+
 function normalizeTier(letter) {
     const up = String(letter || '').trim();
     if (!up) return '';
@@ -122,11 +142,19 @@ function splitStructuredRow(line) {
  * names are dropped; duplicate rows are ignored.
  */
 function parseStructuredRows(raw, roster) {
+    // Collision-safe: a stem may map to SEVERAL roster items ("Sly Flourish"
+    // and "The Sly Flourish" share the stem "flouri"). Keep a list and
+    // disambiguate per row by full-name similarity instead of letting the
+    // second overwrite the first (owner 2026-12-15, librarian #9).
     const byStem = new Map();
     for (const name of roster || []) {
         const stem = nameStem(name);
-        if (stem) byStem.set(stem, name);
+        if (!stem) continue;
+        const list = byStem.get(stem);
+        if (list) list.push(name);
+        else byStem.set(stem, [name]);
     }
+    const allNames = (roster || []).filter(Boolean);
     const rows = [];
     const seen = new Set();
     for (const line of String(raw || '').split(/\r?\n/)) {
@@ -147,13 +175,31 @@ function parseStructuredRows(raw, roster) {
         const tier = latinTier ? normalizeTier(latinTier) : (['S', 'A', 'B', 'C', 'D'].includes(normalizedCell) ? normalizedCell : 'X');
         const desc = parts.slice(2).join(' | ').replace(ROW_LABEL_RE, '').trim();
         if (!desc) continue;
-        let rosterName = byStem.get(nameStem(name));
-        if (!rosterName) {
-            const normalized = normalizeName(name).replace(/-/g, '');
-            for (const [stem, candidate] of byStem) {
-                const shortStem = stem.length >= 6 ? stem.slice(0, 5) : stem;
-                if (normalized.includes(shortStem)) { rosterName = candidate; break; }
+        const normalized = normalizeName(name);
+        const candidates = byStem.get(nameStem(name)) || [];
+        let rosterName = null;
+        if (candidates.length === 1) {
+            rosterName = candidates[0];
+        } else if (candidates.length > 1) {
+            // Same-stem collision: pick the closest full name, roster order
+            // breaks ties.
+            let best = null, bestScore = -1;
+            for (const cand of candidates) {
+                const score = nameSimilarity(normalized, normalizeName(cand));
+                if (score > bestScore) { bestScore = score; best = cand; }
             }
+            rosterName = best;
+        } else {
+            // No stem match at all: fall back to the best similarity across
+            // the whole roster, with a floor so a 5-char fragment cannot
+            // latch onto an unrelated name ("Bob" vs "Bobby's blog"). Ties
+            // keep roster order (strict >).
+            let best = null, bestScore = 0;
+            for (const cand of allNames) {
+                const score = nameSimilarity(normalized, normalizeName(cand));
+                if (score > bestScore) { bestScore = score; best = cand; }
+            }
+            rosterName = bestScore >= 0.5 ? best : null;
         }
         if (!rosterName || seen.has(rosterName)) continue;
         seen.add(rosterName);
@@ -207,5 +253,6 @@ module.exports = {
     // exported for tests
     normalizeName,
     nameStem,
+    nameSimilarity,
     normalizeTier
 };

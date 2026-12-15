@@ -158,6 +158,49 @@ t('reports the roster items that have no row', () => {
     assert.deepStrictEqual(missingRosterItems(ROSTER, rows), ['Lyubov Sobol', 'Maksim Kats', 'Ekaterina Shulman']);
 });
 
+console.log('parseStructuredRows — roster collision (librarian #9)');
+
+t('keeps BOTH roster items that share a last-name token', () => {
+    // "Sly Flourish" and "The Sly Flourish" both stem to "flouri". The old
+    // Map<stem,name> let the second overwrite the first, so one row was
+    // unreachable and the other roster item was reported missing forever.
+    const roster = ['Sly Flourish', 'The Sly Flourish'];
+    const rows = parseStructuredRows([
+        'Sly Flourish | A | short-form video.',
+        'The Sly Flourish | B | long-form essays.',
+    ].join('\n'), roster);
+    assert.deepStrictEqual(rows, [
+        { name: 'Sly Flourish', tier: 'A', desc: 'short-form video.' },
+        { name: 'The Sly Flourish', tier: 'B', desc: 'long-form essays.' },
+    ]);
+    assert.deepStrictEqual(missingRosterItems(roster, rows), []);
+});
+
+t('disambiguates a same-stem collision by full name, not roster order', () => {
+    const roster = ['Sly Flourish', 'The Sly Flourish'];
+    // The row names "The Sly Flourish" first — it must map to the longer
+    // item even though the shorter one is earlier in the roster.
+    const rows = parseStructuredRows('The Sly Flourish | S | essays.', roster);
+    assert.deepStrictEqual(rows, [
+        { name: 'The Sly Flourish', tier: 'S', desc: 'essays.' },
+    ]);
+});
+
+t('does NOT latch a 5-char fragment onto an unrelated name', () => {
+    // Old fallback: normalized.includes(stem.slice(0,5)) let "Bobby's blog"
+    // match roster item "Bob". A similarity floor rejects it.
+    const rows = parseStructuredRows("Bobby's blog | C | a channel.", ['Bob']);
+    assert.deepStrictEqual(rows, []);
+});
+
+t('still folds a genuine misspelling via the similarity fallback', () => {
+    // "Shulmann" vs roster "Shulman": stems share a prefix, similarity >= 0.5.
+    const rows = parseStructuredRows('Ekaterina Shulmann | S | expert.', ROSTER);
+    assert.deepStrictEqual(rows, [
+        { name: 'Ekaterina Shulman', tier: 'S', desc: 'expert.' },
+    ]);
+});
+
 console.log('formatStructuredList');
 
 t('orders tiers S->D and numbers every item sequentially', () => {
