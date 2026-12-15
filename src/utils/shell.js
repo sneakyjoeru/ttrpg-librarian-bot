@@ -1,10 +1,29 @@
 const { exec, spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
+
+// Owner policy (2026-12-15): the throwaway cookie copies cookiesFlagForYtDlp makes for
+// every yt-dlp run are reused for at most 10 minutes, then removed - they otherwise
+// pile up in /tmp on every download host.
+const YTDLP_COOKIE_TTL_MS = 10 * 60 * 1000;
+function sweepYtDlpCookieFiles() {
+    try {
+        const dir = os.tmpdir();
+        for (const f of fs.readdirSync(dir)) {
+            if (!/^ytdlp_cookies_\d+_\d+\.txt$/.test(f)) continue;
+            const p = path.join(dir, f);
+            try {
+                if (Date.now() - fs.statSync(p).mtimeMs > YTDLP_COOKIE_TTL_MS) fs.unlinkSync(p);
+            } catch (_) {}
+        }
+    } catch (_) {}
+}
 
 function runCommand(cmd, timeoutMs = 20000) {
     return new Promise((resolve, reject) => {
         exec(cmd, { timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 50 * 1024 * 1024 }, (err, stdout, stderr) => {
+            sweepYtDlpCookieFiles();
             if (err) {
                 err.stdout = stdout;
                 err.stderr = stderr;
@@ -69,6 +88,7 @@ function runCommandStream(cmd, { timeoutMs = 0, onStdout = null, onStderr = null
 
         child.on('close', (code) => {
             if (timeout) clearTimeout(timeout);
+            sweepYtDlpCookieFiles();
             if (stdoutBuf && onStdout) {
                 try { onStdout(stdoutBuf.replace(/\r$/, ''), 'stdout'); } catch (_) {}
             }
@@ -87,6 +107,7 @@ function runCommandStream(cmd, { timeoutMs = 0, onStdout = null, onStderr = null
 
         child.on('error', (err) => {
             if (timeout) clearTimeout(timeout);
+            sweepYtDlpCookieFiles();
             reject(err);
         });
     });
@@ -257,6 +278,7 @@ function cookiesFlagForYtDlp(cookiesPath) {
 
 module.exports = {
     cookiesFlagForYtDlp,
+    sweepYtDlpCookieFiles,
     runCommand,
     runCommandStream,
     buildSshPrefix,

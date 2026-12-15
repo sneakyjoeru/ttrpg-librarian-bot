@@ -32,6 +32,12 @@ No taps or swipes are scripted; the app is only opened through deep links, and t
 service spaces app sessions randomly (45-120 s), caps them at 10/hour and 40/day, and
 caches every result for 7 days so a repeated link never touches the app.
 
+The service picks its extractor with `IG_FETCH_SCRIPT` in `ig-vm-service.env`. Since
+2026-12-15 it runs `ig-download.py`: the parser is a rooted PHONE with the patched (Piko)
+Instagram app instead of the BlissOS VM — the app's own "Download current media" saves the
+original file (with audio) to `/sdcard/Download/<user>_<mediaid>.<ext>`, which is pulled
+and deleted again. The VM/ig-fetch path above remains available as the other script.
+
 ## What you need
 
 | item | used here |
@@ -109,6 +115,26 @@ docker exec librarian-bot node scripts/reprocess-instagram.js --dry-run         
 docker exec librarian-bot node scripts/reprocess-instagram.js --limit 20 --gap 370
 ```
 Posts are edited in place. `--gap 370` keeps a large backlog under the 10/hour cap.
+
+## Identity check and trash policy (2026-12-15)
+
+`ig-download.py` verifies the media id inside the downloaded file's name against the
+requested shortcode before using it. The app encodes media ids as 66-bit base64 numbers —
+the same encoding as its ExoPlayer cache keys and its download names, NOT the public-API
+8-byte id (a different number ~4x smaller; measured on reel Dg-cAzWtloy: app filename id
+4052799915124218418 vs standard base64url decode 1013199978781054604). A file for a
+different post is deleted from the phone and never selected; after 3 attempts the job fails
+cleanly (502) and the bot falls through to its next strategy — it never posts a stranger's
+media. That is the fix for 2026-12-15 18:11 UTC, when reel Dg-cAzWtloy was posted as
+iamcelxijke's reel DgVNEGzIVnc: the old code took the newest file in /sdcard/Download
+regardless of which post the app had actually downloaded.
+
+Trash policy (owner, 2026-12-15): the phone keeps nothing from a download session — the
+app's copy is deleted after the pull, and mismatched/leftover files produced during the
+session are removed when it ends. Locally a verified download is reused for 10 minutes
+(`IG_DL_CACHE_MINUTES`, default 10; `~/android-vm/media/dlcache`), then deleted; the
+yt-dlp throwaway cookie copies the bots make are swept with the same 10-minute window
+(`sweepYtDlpCookieFiles` in src/utils/shell.js).
 
 ## Known limits
 
