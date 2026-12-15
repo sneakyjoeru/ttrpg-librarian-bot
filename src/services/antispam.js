@@ -227,7 +227,8 @@ function initAntispam() {
     }
     _save();
     console.log(`[Antispam] Active: same message in >${ANTISPAM_CHANNEL_THRESHOLD} channels / ` +
-        `${ANTISPAM_WINDOW_MS / 3600000}h, or @everyone ${ANTISPAM_MENTION_COUNT}x / ` +
+        `${ANTISPAM_WINDOW_MS / 3600000}h, or ${ANTISPAM_DUP_COUNT}x identical / ` +
+        `${ANTISPAM_DUP_WINDOW_MS / 60000}m (any channels), or @everyone ${ANTISPAM_MENTION_COUNT}x / ` +
         `${ANTISPAM_MENTION_WINDOW_MS / 60000}m all-identical → ban (<${ANTISPAM_NEWBIE_DAYS}d tenure) or ` +
         `${ANTISPAM_TIMEOUT_DAYS}d timeout + purge; state pruned (${pruned} stale user(s)).`);
 }
