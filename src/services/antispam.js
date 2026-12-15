@@ -9,11 +9,19 @@
 //   set (name:size:contentType), because the real spam carries no text — the
 //   images ARE the message. The identical-message requirement is mandatory:
 //   a user typing different messages in 5 channels is never touched.
+//   Owner 2026-12-15: "at least 4 channels must be spammed rapidly before
+//   reaction" — the fastest duplicate trigger (3 identical within 2 minutes,
+//   any channel count) is decision-model gated, so a 4-channel rapid storm is
+//   reacted to within ~2 minutes instead of waiting for the 1-hour bar.
 //
-//   A faster second trigger (owner, 2026-12-15): @everyone mentioned 5 times
-//   within 5 minutes — Discord rate-limits repeated @everyone pings, so this
-//   is a strong spam signal — AND every message in that window is identical.
-//   Catches a rapid identical-post storm before the 5-channel / 1-hour bar.
+//   A faster second trigger (owner spec 2026-12-15, re-specced same day):
+//   @everyone posted in MORE THAN 4 distinct channels within 5 minutes with
+//   same-or-similar messages — the decision model (Google AI Studio key,
+//   local-LLM fallback) confirms before any ban/timeout; no certainty, no
+//   action. Catches a rapid identical-post storm before the channel bars.
+//   A third, fastest trigger: 3 identical messages within 2 minutes (any
+//   channel count) — same decision-model gate (owner: "same speedup option
+//   as with heyrobot").
 //
 //   * joined < ANTISPAM_NEWBIE_DAYS (7) days ago  → BAN (with Discord's 7-day
 //     message purge) + delete every tracked message + report in #modlog with
@@ -33,6 +41,10 @@
 //   k = message key, c = channel id, m = message id, t = timestamp (ms),
 //   e = mentioned @everyone.
 //   msgs is pruned to ANTISPAM_WINDOW_MS on every message and at init.
+//   Banned/timed-out entities are NOT remembered once the action succeeded;
+//   a FAILED ban/timeout is kept as a `pending` record, retried every 5 min
+//   and abandoned (with a modlog report) after 24 h — bot/platform restarts
+//   resume it from disk.
 //
 // Enable/disable: config.js ANTISPAM_ENABLED (env ANTISPAM_ENABLED=0).
 
@@ -56,10 +68,31 @@ const {
     ADMIN_ROLE_ID,
     DM_ROLE_ID,
 } = require('../config');
+const {
+    GEMINI_API_URL,
+    GEMINI_MODEL,
+    GEMINI_TIMEOUT_MS,
+    geminiApiKey,
+    OLLAMA_URL,
+    OLLAMA_MODEL,
+} = require('../config');
+const axios = require('axios');
 
 const STATE_PATH = path.resolve(process.cwd(), ANTISPAM_STATE_PATH);
 const BAN_DELETE_SECONDS = 7 * 24 * 60 * 60; // Discord maximum for ban-time purge
 const DAY_MS = 24 * 60 * 60 * 1000;
+// Owner 2026-12-15: "antispam must delete all messages of spammer" — keep
+// tracked message ids for Discord's maximum purge window (7 days) and prune
+// anything older, so the state file cannot grow without bound.
+const TRACK_RETENTION_MS = BAN_DELETE_SECONDS * 1000;
+// Fast decision-gated duplicate trigger (owner: "same speedup option as with
+// heyrobot" — at least 4 channels spammed rapidly get reacted to in ~2 min).
+const FAST_DUP_WINDOW_MS = 2 * 60 * 1000;
+const FAST_DUP_COUNT = 3;
+const DECISION_COOLDOWN_MS = 5 * 60 * 1000;
+// Failed ban/timeout: report, retry, abandon after one day (owner 2026-12-15).
+const PENDING_RETRY_MS = 5 * 60 * 1000;
+const PENDING_TTL_MS = DAY_MS;
 
 // ---------------------------------------------------------------------------
 // Message identity
@@ -129,22 +162,46 @@ function findDuplicateBurst(msgs, now) {
     return null;
 }
 
+/** Strip @everyone/@here tokens so similarity compares the message text. */
+function _stripMentions(text) {
+    return String(text || '').replace(/@(?:everyone|here)\b/gi, ' ');
+}
+
+/** Word-set Jaccard similarity in [0,1]; 0 when either side is empty. */
+function _jaccard(a, b) {
+    const wa = new Set(String(a || '').split(/\s+/).filter(Boolean));
+    const wb = new Set(String(b || '').split(/\s+/).filter(Boolean));
+    if (!wa.size || !wb.size) return 0;
+    let inter = 0;
+    for (const w of wa) if (wb.has(w)) inter++;
+    return inter / (wa.size + wb.size - inter);
+}
+
 /**
- * Second, faster trigger (owner spec 2026-12-15): @everyone mentioned
- * ANTISPAM_MENTION_COUNT times within ANTISPAM_MENTION_WINDOW_MS — Discord
- * rate-limits repeated @everyone pings, so this is a strong spam signal —
- * AND every message in that window is identical (one shared key). Returns the
- * burst or null. Complements findDuplicateBurst: it catches rapid bursts that
- * stay under the 5-channel / 1-hour bar.
+ * Second, faster trigger (owner spec re-specced 2026-12-15): @everyone posted
+ * in MORE THAN ANTISPAM_CHANNEL_THRESHOLD distinct channels within
+ * ANTISPAM_MENTION_WINDOW_MS with same-or-similar messages. Returns the burst
+ * (with `similar` when the texts differ but overlap >= 60%); the CALLER must
+ * confirm it with the decision model before acting — no certainty, no action.
  * @param {{k:string,c:string,m:string,t:number,e:boolean}[]} msgs
  */
 function findMentionBurst(msgs, now) {
     const fresh = (msgs || []).filter(m => m.t >= now - ANTISPAM_MENTION_WINDOW_MS);
     const everyone = fresh.filter(m => m.e);
     if (everyone.length < ANTISPAM_MENTION_COUNT) return null;
+    const channels = new Set(fresh.map(m => m.c));
+    if (channels.size <= ANTISPAM_CHANNEL_THRESHOLD) return null; // owner: more than 4 channels
+    const texts = fresh.map(m => _stripMentions(m.k.split('\u0000')[0]));
+    const base = texts[0];
+    let similar = false;
     const keys = new Set(fresh.map(m => m.k));
-    if (keys.size !== 1) return null; // not all identical → not the spam pattern
-    return { key: fresh[0].k, count: everyone.length, channels: new Set(fresh.map(m => m.c)) };
+    if (keys.size === 1) {
+        similar = false;
+    } else {
+        similar = texts.every(t => t === base || _jaccard(base, t) >= 0.6);
+        if (!similar) return null;
+    }
+    return { key: fresh[0].k, count: everyone.length, channels, similar };
 }
 
 /**
@@ -167,6 +224,102 @@ function findRapidDuplicateBurst(msgs, now) {
     }
     return null;
 }
+
+/**
+ * Fastest trigger (owner 2026-12-15: "same speedup option as with heyrobot"):
+ * FAST_DUP_COUNT identical messages within FAST_DUP_WINDOW_MS (2 min), any
+ * channel count. Decision-model gated like findMentionBurst.
+ * @param {{k:string,c:string,m:string,t:number,e:boolean}[]} msgs
+ */
+function findFastDuplicateBurst(msgs, now) {
+    const fresh = (msgs || []).filter(m => m.t >= now - FAST_DUP_WINDOW_MS);
+    const counts = new Map();
+    for (const m of fresh) counts.set(m.k, (counts.get(m.k) || 0) + 1);
+    for (const [k, count] of counts) {
+        if (count >= FAST_DUP_COUNT) {
+            return { key: k, count, channels: new Set(fresh.filter(m => m.k === k).map(m => m.c)) };
+        }
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// Decision model (owner 2026-12-15: "decision making api, llm fallback -> ban
+// if matches"; the Google AI Studio decision key lives in secrets_discord.php /
+// GEMINI_API_KEY, never in the repo). Primary: Gemini decision model. Fallback:
+// the local Ollama LLM. Both unreachable/unparseable => null => NO action.
+// ---------------------------------------------------------------------------
+
+const SPAM_BURST_PROMPT = (text, count, channels) => `You are a moderation classifier for a Discord community.
+The same or very similar message was posted ${count} times across ${channels} Discord channels within a few minutes — a rapid duplicate burst.
+Classify whether this is SPAM (mass repeated posting / flood) rather than a normal user repeating a short acknowledgement.
+Reply with JSON only: {"spam": true or false, "reason": "<max 15 words>"}
+
+Message:
+"""
+${String(text || '').slice(0, 2000)}
+"""`;
+
+async function _askDecisionModel(prompt) {
+    if (geminiApiKey) {
+        try {
+            const resp = await axios.post(GEMINI_API_URL, {
+                contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                generationConfig: {
+                    temperature: 0.1,
+                    maxOutputTokens: 300,
+                    responseMimeType: 'application/json',
+                    // Thinking tokens eat the output budget and truncate the
+                    // JSON; the decision verdict needs no reasoning.
+                    thinkingConfig: { thinkingBudget: 0 },
+                },
+            }, {
+                timeout: GEMINI_TIMEOUT_MS,
+                headers: { 'Content-Type': 'application/json', 'X-goog-api-key': geminiApiKey },
+            });
+            const parts = resp.data && resp.data.candidates && resp.data.candidates[0] &&
+                resp.data.candidates[0].content && resp.data.candidates[0].content.parts;
+            const content = Array.isArray(parts)
+                ? parts.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('').trim()
+                : '';
+            const m = content.match(/\{[\s\S]*\}/);
+            if (m) return { parsed: JSON.parse(m[0]), backend: 'gemini' };
+            console.warn(`[Antispam] Gemini returned no parsable JSON (content: "${content.slice(0, 80)}"); falling back to the local model.`);
+        } catch (err) {
+            console.warn(`[Antispam] Gemini decision failed (${err.message}); falling back to the local model.`);
+        }
+    }
+    try {
+        const resp = await axios.post(OLLAMA_URL, {
+            model: OLLAMA_MODEL,
+            prompt,
+            stream: false,
+            options: { temperature: 0.1, num_ctx: 1024 },
+        }, { timeout: GEMINI_TIMEOUT_MS });
+        const content = resp.data && typeof resp.data.response === 'string' ? resp.data.response.trim() : '';
+        const m = content.match(/\{[\s\S]*\}/);
+        if (!m) return null;
+        return { parsed: JSON.parse(m[0]), backend: 'local' };
+    } catch (err) {
+        console.warn(`[Antispam] Decision model unreachable (${err.message}); leaving the message alone.`);
+        return null;
+    }
+}
+
+async function classifySpamBurst(text, count, channels) {
+    // Test seam: tests inject a verdict without a network round-trip.
+    if (_decisionFn) return _decisionFn(text, count, channels);
+    const res = await _askDecisionModel(SPAM_BURST_PROMPT(text, count, channels));
+    if (!res) return null;
+    return {
+        spam: res.parsed.spam === true,
+        reason: String(res.parsed.reason || '').slice(0, 200),
+        backend: res.backend,
+    };
+}
+
+let _decisionFn = null;
+function _setDecisionFnForTests(fn) { _decisionFn = fn; }
 
 // ---------------------------------------------------------------------------
 // State
@@ -210,7 +363,7 @@ function _isExemptMember(member) {
 }
 
 /** Boot hook: prune stale state and log the active configuration. */
-function initAntispam() {
+function initAntispam(client = null) {
     if (!ANTISPAM_ENABLED) {
         console.log('[Antispam] Disabled (ANTISPAM_ENABLED=0).');
         return;
@@ -219,8 +372,8 @@ function initAntispam() {
     const now = Date.now();
     let pruned = 0;
     for (const [k, u] of Object.entries(st.users)) {
-        u.msgs = (u.msgs || []).filter(m => m.t >= now - ANTISPAM_WINDOW_MS);
-        if (!u.msgs.length && (!u.timedOutUntil || u.timedOutUntil < now)) {
+        u.msgs = (u.msgs || []).filter(m => m.t >= now - TRACK_RETENTION_MS);
+        if (!u.msgs.length && !u.pending && (!u.timedOutUntil || u.timedOutUntil < now)) {
             delete st.users[k];
             pruned++;
         }
@@ -228,9 +381,77 @@ function initAntispam() {
     _save();
     console.log(`[Antispam] Active: same message in >${ANTISPAM_CHANNEL_THRESHOLD} channels / ` +
         `${ANTISPAM_WINDOW_MS / 3600000}h, or ${ANTISPAM_DUP_COUNT}x identical / ` +
-        `${ANTISPAM_DUP_WINDOW_MS / 60000}m (any channels), or @everyone ${ANTISPAM_MENTION_COUNT}x / ` +
-        `${ANTISPAM_MENTION_WINDOW_MS / 60000}m all-identical → ban (<${ANTISPAM_NEWBIE_DAYS}d tenure) or ` +
+        `${ANTISPAM_DUP_WINDOW_MS / 60000}m (any channels); @everyone >${ANTISPAM_CHANNEL_THRESHOLD}-channel bursts and ` +
+        `${FAST_DUP_COUNT}x/${FAST_DUP_WINDOW_MS / 60000}m are decision-model gated → ban (<${ANTISPAM_NEWBIE_DAYS}d tenure) or ` +
         `${ANTISPAM_TIMEOUT_DAYS}d timeout + purge; state pruned (${pruned} stale user(s)).`);
+    if (client) {
+        // Resume a ban/timeout whose first attempt failed (missing permissions
+        // etc.); the pending record is on disk, so restarts resume it.
+        resumePendingAntispam(client).catch((err) => console.warn('[Antispam] resume failed:', err.message));
+        const timer = setInterval(() => {
+            resumePendingAntispam(client).catch(() => {});
+        }, PENDING_RETRY_MS);
+        if (typeof timer.unref === 'function') timer.unref();
+    }
+}
+
+/**
+ * Retry pending bans/timeouts whose first attempt failed while their 1-day
+ * window is open; abandon + report when it expires (owner 2026-12-15).
+ */
+async function resumePendingAntispam(client) {
+    if (!ANTISPAM_ENABLED || !client) return;
+    if (!client.isReady || !client.isReady()) return;
+    const st = _load();
+    const now = Date.now();
+    let dirty = false;
+    for (const [key, entry] of Object.entries(st.users || {})) {
+        const p = entry && entry.pending;
+        if (!p) continue;
+        if (p.expiresAt && now >= p.expiresAt) {
+            delete st.users[key];
+            dirty = true;
+            console.warn(`[Antispam] Abandoning pending ${p.action} for ${p.tag || p.userId} after 24h (${p.why}).`);
+            try {
+                const guild = client.guilds.cache.get(p.guildId) || await client.guilds.fetch(p.guildId).catch(() => null);
+                if (guild) {
+                    await _postModlog(client,
+                        `⚠️ **Antispam: pending ${p.action} ABANDONED** for ${p.tag || p.userId} (\`${p.userId}\`) after 24 h.\n` +
+                        `Reason: ${p.why}\nCheck the bot's permissions (Ban Members / Moderate Members, role hierarchy).`, true);
+                }
+            } catch (_) { /* modlog best-effort */ }
+            continue;
+        }
+        const guild = client.guilds.cache.get(p.guildId) || await client.guilds.fetch(p.guildId).catch(() => null);
+        if (!guild) continue;
+        let ok = false;
+        let error = null;
+        if (p.action === 'ban') {
+            try {
+                await guild.members.ban(p.userId, { deleteMessageSeconds: BAN_DELETE_SECONDS, reason: `Antispam: ${p.why}`.slice(0, 500) });
+                ok = true;
+            } catch (err) { error = err.message; }
+        } else {
+            const member = guild.members.cache.get(p.userId) || await guild.members.fetch(p.userId).catch(() => null);
+            if (!member) error = 'member unavailable';
+            else {
+                try {
+                    await member.timeout(ANTISPAM_TIMEOUT_DAYS * DAY_MS, `Antispam: ${p.why}`.slice(0, 500));
+                    ok = true;
+                } catch (err) { error = err.message; }
+            }
+        }
+        if (!ok) {
+            console.warn(`[Antispam] Pending ${p.action} for ${p.tag || p.userId} still failing: ${error}`);
+            continue;
+        }
+        delete st.users[key]; // action finished — the entity is not remembered
+        dirty = true;
+        await _postModlog(client,
+            `✅ **Antispam ${p.action} completed after retry** for ${p.tag || p.userId} (\`${p.userId}\`)\n` +
+            `Reason: ${p.why}`, true);
+    }
+    if (dirty) _save();
 }
 
 // ---------------------------------------------------------------------------
@@ -251,9 +472,16 @@ function _attachmentNote(message) {
     return ` [${list.length} attachment(s): ${list.map(a => a.name || 'file').join(', ')}]`;
 }
 
-async function _deleteTracked(client, msgs) {
+/**
+ * Delete ONLY the spammer's burst messages: those carrying the burst key
+ * inside the burst window (owner 2026-12-15: "Must only delete messages of
+ * spammer" — a veteran's older normal chat is never touched).
+ */
+async function _deleteTracked(client, msgs, key, windowStart) {
     let deleted = 0;
-    for (const m of msgs) {
+    for (const m of (msgs || [])) {
+        if (key !== undefined && m.k !== key) continue;
+        if (windowStart !== undefined && m.t < windowStart) continue;
         try {
             const ch = await client.channels.fetch(m.c);
             await ch.messages.delete(m.m);
@@ -277,7 +505,7 @@ async function _postModlog(client, content, pingAdmins) {
     }
 }
 
-async function _banAndPurge(client, message, entry, why) {
+async function _banAndPurge(client, message, entry, why, burst) {
     const user = message.author;
     let banned = false;
     let banError = null;
@@ -288,21 +516,32 @@ async function _banAndPurge(client, message, entry, why) {
         banError = err.message;
         console.error(`[Antispam] Ban failed for ${user.tag} (${user.id}):`, err.message);
     }
-    const deleted = await _deleteTracked(client, entry.msgs);
+    const now = Date.now();
+    const windowStart = burst ? now - (burst.windowMs || ANTISPAM_WINDOW_MS) : undefined;
+    const deleted = await _deleteTracked(client, entry.msgs, burst ? burst.key : undefined, windowStart);
     const total = entry.msgs.length;
     console.log(`[Antispam] ${banned ? 'BANNED' : 'BAN FAILED'} ${user.tag} (${user.id}) — ${why}; messages removed ${deleted}/${total}.`);
-    await _postModlog(client,
-        `🚫 **Antispam ban** ${user.tag} (<@${user.id}>, \`${user.id}\`)\n` +
-        `Reason: ${why}\n` +
-        `Joined <t:${Math.floor((entry.joinedAt || Date.now()) / 1000)}:R>. Messages removed: ${deleted}/${total}.` +
-        (banError ? `\nError: ${banError}` : '') + '\n' +
-        _quote((message.content || '') + _attachmentNote(message)), true);
-    return banned;
+    if (banned) {
+        await _postModlog(client,
+            `🚫 **Antispam ban** ${user.tag} (<@${user.id}>, \`${user.id}\`)\n` +
+            `Reason: ${why}\n` +
+            `Joined <t:${Math.floor((entry.joinedAt || Date.now()) / 1000)}:R>. Messages removed: ${deleted}/${total}.\n` +
+            _quote((message.content || '') + _attachmentNote(message)), true);
+    } else {
+        await _postModlog(client,
+            `⚠️ **Antispam: ban FAILED** for ${user.tag} (<@${user.id}>, \`${user.id}\`)\n` +
+            `Reason: ${why}\nError: ${banError}\n` +
+            `The bot needs the **Ban Members** permission (role above the target). ` +
+            `Retrying every ${Math.round(PENDING_RETRY_MS / 60000)} min for up to 24 h, then abandoning.`, true);
+    }
+    return { ok: banned, error: banError, deleted, total };
 }
 
-async function _timeoutAndPurge(client, message, entry, why) {
+async function _timeoutAndPurge(client, message, entry, why, burst) {
     const user = message.author;
-    const deleted = await _deleteTracked(client, entry.msgs);
+    const now = Date.now();
+    const windowStart = burst ? now - (burst.windowMs || ANTISPAM_WINDOW_MS) : undefined;
+    const deleted = await _deleteTracked(client, entry.msgs, burst ? burst.key : undefined, windowStart);
     const total = entry.msgs.length;
 
     const member = message.member || await message.guild.members.fetch(user.id).catch(() => null);
@@ -323,21 +562,38 @@ async function _timeoutAndPurge(client, message, entry, why) {
     console.log(`[Antispam] ${timedOut ? 'TIMED OUT' : 'TIMEOUT FAILED'} ${user.tag} (${user.id}) — ${why}; messages removed ${deleted}/${total}.`);
 
     // #general notice (owner spec): spammer caught + messages cleared, tag the
-    // user, ask them to fix their security.
+    // user, ask them to fix their security. The reason is the REAL trigger,
+    // not a hardcoded channel count.
     try {
         const ch = await client.channels.fetch(GENERAL_CHANNEL_ID);
         await ch.send({
             content:
-                `🚨 **Spam caught:** <@${user.id}> posted the same message in more than ${ANTISPAM_CHANNEL_THRESHOLD} channels within an hour. ` +
+                `🚨 **Spam caught:** <@${user.id}> — ${why}. ` +
                 `Their messages have been cleared and they are timed out for ${ANTISPAM_TIMEOUT_DAYS} days.\n` +
                 `<@${user.id}> — if this wasn't you, your Discord account may be compromised: change your password, ` +
-                `enable two-factor authentication and review your active sessions, then let a moderator know.`,
+                `enable two-factor authentication and review your active sessions, then let a moderator know.` +
+                (timedOut ? '' : `\n(Error: ${timeoutError})`),
             allowedMentions: { users: [user.id], roles: [] },
         });
     } catch (err) {
         console.warn('[Antispam] #general post failed:', err.message);
     }
-    return { timedOut, timeoutError, deleted, total };
+    return { ok: timedOut, error: timeoutError, deleted, total };
+}
+
+function _pendingRecord(action, why, message, entry, now) {
+    return {
+        action,
+        why,
+        since: now,
+        expiresAt: now + PENDING_TTL_MS,
+        guildId: String(message.guild.id),
+        userId: String(message.author.id),
+        tag: message.author.tag || message.author.username || String(message.author.id),
+        joinedAt: entry.joinedAt || now,
+        quote: (message.content || '').slice(0, 700),
+        note: _attachmentNote(message),
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -382,36 +638,59 @@ async function _processMessage(client, message, key) {
     if (entry.timedOutUntil && entry.timedOutUntil > now) return false;
 
     if (_isExemptMember(message.member)) {
-        entry.msgs = [];
-        entry.status = 'exempt';
-        entry.updatedAt = now;
+        delete st.users[key]; // exempt users are not remembered
         _save();
         return false;
     }
 
+    // Prune tracked message ids older than Discord's 7-day purge window.
+    entry.msgs = (entry.msgs || []).filter(m => m.t >= now - TRACK_RETENTION_MS);
     if (isTrackable(message) && !entry.msgs.some(m => m.m === message.id)) {
         entry.msgs.push({ k: messageKey(message), c: message.channel.id, m: message.id, t: now, e: mentionsEveryone(message) });
     }
     entry.updatedAt = now;
     _save();
 
-    // Two triggers, evaluated in order; the faster @everyone rate-limit burst
-    // is checked too so a rapid identical-post storm is caught before the
-    // 5-channel / 1-hour bar is reached.
-    const channelBurst = findDuplicateBurst(entry.msgs, now);
-    const mentionBurst = channelBurst ? null : findMentionBurst(entry.msgs, now);
-    const rapidDupBurst = (channelBurst || mentionBurst) ? null : findRapidDuplicateBurst(entry.msgs, now);
-    const burst = channelBurst || mentionBurst || rapidDupBurst;
+    // Deterministic triggers first (free, instant), then the decision-gated
+    // fast triggers (owner 2026-12-15: decision API for faster reaction).
+    let burst = findDuplicateBurst(entry.msgs, now);
+    let gated = false;
+    if (!burst) {
+        burst = findRapidDuplicateBurst(entry.msgs, now);
+        if (burst) burst.windowMs = ANTISPAM_DUP_WINDOW_MS;
+    }
+    if (!burst) {
+        burst = findMentionBurst(entry.msgs, now);
+        if (burst) { burst.windowMs = ANTISPAM_MENTION_WINDOW_MS; gated = true; }
+    }
+    if (!burst) {
+        burst = findFastDuplicateBurst(entry.msgs, now);
+        if (burst) { burst.windowMs = FAST_DUP_WINDOW_MS; gated = true; }
+    }
     if (!burst) return false;
 
-    const user = message.author;
+    // Decision-gated triggers need the model's verdict; no certainty, no action.
+    // The cooldown caps the metered calls (owner: "think about downsides in cost").
+    if (gated) {
+        if (entry.lastDecisionAt && now - entry.lastDecisionAt < DECISION_COOLDOWN_MS) return false;
+        entry.lastDecisionAt = now;
+        _save();
+        const text = _stripMentions(message.content || '').trim() ||
+            (attachmentSig(message) ? '[attachments]' : '');
+        const decision = await classifySpamBurst(text, burst.count || burst.channels.size, burst.channels.size);
+        if (!decision) return false; // model unreachable → leave the message alone
+        if (!decision.spam) {
+            console.log(`[Antispam] Burst but the decision model says not spam: ${decision.reason || '(no reason)'} — leaving alone.`);
+            return false;
+        }
+    }
+
     const joinedAt = entry.joinedAt || message.member?.joinedTimestamp || now;
     const tenureDays = Math.floor((now - joinedAt) / DAY_MS);
-    const head = channelBurst
-        ? `same message posted in ${channelBurst.channels.size} channels within ${ANTISPAM_WINDOW_MS / 3600000}h`
-        : mentionBurst
-            ? `@everyone mentioned ${mentionBurst.count}x within ${ANTISPAM_MENTION_WINDOW_MS / 60000}m and all messages identical (rate-limit spam signal)`
-            : `same message posted ${rapidDupBurst.count}x within ${ANTISPAM_DUP_WINDOW_MS / 60000}m (rapid duplicate burst)`;
+    const windowMin = Math.round((burst.windowMs || ANTISPAM_WINDOW_MS) / 60000);
+    const head = burst.count === undefined
+        ? `same message posted in ${burst.channels.size} channel(s) within ${windowMin}m`
+        : `same message posted ${burst.count}x within ${windowMin}m` + (burst.similar ? ' (similar messages)' : '');
     const why = head +
         (tenureDays < ANTISPAM_NEWBIE_DAYS
             ? ` (joined ${tenureDays}d ago)`
@@ -419,21 +698,25 @@ async function _processMessage(client, message, key) {
 
     if (tenureDays < ANTISPAM_NEWBIE_DAYS) {
         // Fresh account → ban + purge.
-        entry.status = 'banned';
-        entry.bannedAt = now;
-        _save();
-        await _banAndPurge(client, message, entry, why);
-        entry.msgs = [];
+        const res = await _banAndPurge(client, message, entry, why, burst);
+        if (res.ok) {
+            delete st.users[key]; // processing finished — the entity is not remembered
+        } else {
+            entry.pending = _pendingRecord('ban', why, message, entry, now);
+        }
+        entry.updatedAt = now;
         _save();
         return true;
     }
 
     // Longer tenure → purge + timeout + #general notice.
-    entry.status = 'timedout';
-    entry.timedOutUntil = now + ANTISPAM_TIMEOUT_DAYS * DAY_MS;
-    _save();
-    await _timeoutAndPurge(client, message, entry, why);
-    entry.msgs = [];
+    const res = await _timeoutAndPurge(client, message, entry, why, burst);
+    if (res.ok) {
+        delete st.users[key]; // processing finished — the entity is not remembered
+    } else {
+        entry.pending = _pendingRecord('timeout', why, message, entry, now);
+    }
+    entry.updatedAt = now;
     _save();
     return true;
 }
@@ -441,6 +724,7 @@ async function _processMessage(client, message, key) {
 module.exports = {
     initAntispam,
     handleAntispamMessage,
+    resumePendingAntispam,
     normalizeContent,
     attachmentSig,
     messageKey,
@@ -449,4 +733,7 @@ module.exports = {
     findDuplicateBurst,
     findMentionBurst,
     findRapidDuplicateBurst,
+    findFastDuplicateBurst,
+    classifySpamBurst,
+    _setDecisionFnForTests,
 };

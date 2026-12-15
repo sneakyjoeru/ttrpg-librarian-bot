@@ -60,6 +60,15 @@ let llmDown = false;
 const llmSeen = []; // the user message text DeepSeek was asked about, in order
 axios.post = async (url, body) => {
     llmCalls++;
+    // Shape-aware stub: the Gemini decision path posts {contents:[...]}, the
+    // DeepSeek path posts {messages:[...]}. Answering only one shape made the
+    // other throw and fall through, double-counting llmCalls (the 34/36
+    // regression). Both shapes get the same verdict.
+    if (body && body.contents) {
+        llmSeen.push(body.contents[0].parts[0].text);
+        if (llmDown) throw new Error('connect ECONNREFUSED');
+        return { data: { candidates: [{ content: { parts: [{ text: JSON.stringify(llmAnswer) }] } }] } };
+    }
     llmSeen.push(body.messages[1].content);
     if (llmDown) throw new Error('connect ECONNREFUSED');
     return { data: { choices: [{ message: { content: JSON.stringify(llmAnswer) } }] } };
@@ -154,13 +163,15 @@ axios.post = async (url, body) => {
     });
 
     scanner.handleNewbieJoin({ guild: { id: G }, id: 'outage', user: { bot: false, tag: 'outage' }, joinedTimestamp: Date.now() });
-    await test('DeepSeek down (after 1 retry) → strong keywords still do NOT ban; admins pinged', async () => {
+    await test('decision models down (after 1 retry) → strong keywords still do NOT ban; admins pinged', async () => {
         llmDown = true;
         const calls = llmCalls, n = w.modlog.length;
         assert.ok(scanner.scoreSolicitation(BAD).strong);
         assert.strictEqual(await scanner.handleNewbieMessage(w.client, w.msg('outage', BAD)), false);
         llmDown = false;
-        assert.strictEqual(llmCalls, calls + 2, 'one call + one retry');
+        // Two passes (initial + retry) × two backends (Gemini decision first,
+        // DeepSeek fallback) — every one fails while the models are down.
+        assert.strictEqual(llmCalls, calls + 4, 'one call per backend + one retry');
         assert.strictEqual(w.bans.length, 1);
         assert.deepStrictEqual(w.modlog[n].allowedMentions.roles, [cfg.ADMIN_ROLE_ID]);
     });

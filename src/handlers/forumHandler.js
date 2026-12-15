@@ -183,7 +183,12 @@ async function fetchViaBrowser(postUrl) {
             const videoEls = Array.from(postContainer.querySelectorAll('video'));
             for (const v of videoEls) {
                 const src = v.src || (v.querySelector('source') ? v.querySelector('source').src : '');
-                if (src && !src.includes(${JSON.stringify(staticHost)})) data.videos.push(src.replace(/&amp;/g, '&'));
+                // blob:/data: sources are the player's in-memory handles, not
+                // fetchable URLs — pushing them into data.videos burned the
+                // MAX_MEDIA_ITEMS budget on yt-dlp + axios attempts that can
+                // never succeed (owner 2026-12-15: local yt-dlp first, and it
+                // needs real URLs).
+                if (src && !src.startsWith('blob:') && !src.startsWith('data:') && !src.includes(${JSON.stringify(staticHost)})) data.videos.push(src.replace(/&amp;/g, '&'));
             }
             const postHtml = postContainer ? postContainer.outerHTML : '';
             const vReddBase = ${JSON.stringify(vHost).replace(/\./g, '\\.')};

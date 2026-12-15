@@ -17,12 +17,7 @@ const {
     DISCORD_MESSAGE_LIMIT,
     deepseekApiKey,
     DEEPSEEK_API_URL,
-    DEEPSEEK_MODEL,
-    openrouterApiKey,
-    OPENROUTER_API_URL,
-    OPENROUTER_MODEL,
-    OPENROUTER_MAX_TOKENS,
-    OPENROUTER_TIMEOUT_MS
+    DEEPSEEK_MODEL
 } = require('../config');
 
 const YOUTUBE_LINK_REGEX = /https?:\/\/(?:www\.)?(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=|shorts\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/i;
@@ -76,58 +71,48 @@ ${transcript}
 
 Summary:`;
 
-// === OpenRouter (GLM 5.3 Flash) answer guard ===
-// A reasoning model can spend the whole max_tokens budget before emitting any
-// content and can be cut mid-sentence. An empty or cut answer is retried /
-// continued, and a still-cut answer throws so the caller falls back to
-// DeepSeek instead of shipping half a sentence (ported from heyrobot, 2026-12-01).
-const OPENROUTER_MAX_CONTINUATIONS = 2;
-const OPENROUTER_CONTINUE_PROMPT = 'Continue the answer exactly where it stopped. Do not repeat what you already wrote, do not start over, no preamble — just the continuation.';
+// === Local-first LLM order (owner 2026-12-15) ===
+// The librarian runs its LOCAL LLMs by default and falls back to the DeepSeek
+// API only when the local engine has no free slot / fails. OpenRouter and the
+// Gemini LLM provider are retired; Gemini remains decision-model-only.
+const CONTINUE_PROMPT = 'Continue the answer exactly where it stopped. Do not repeat what you already wrote, do not start over, no preamble — just the continuation.';
 
-async function postOpenRouter(messages, maxTokens) {
-    return axios.post(OPENROUTER_API_URL, {
-        model: OPENROUTER_MODEL,
+async function postDeepSeek(messages, maxTokens) {
+    return axios.post(DEEPSEEK_API_URL, {
+        model: DEEPSEEK_MODEL,
         messages,
         stream: false,
-        temperature: 0.3,
+        temperature: 0.4,
         max_tokens: maxTokens
     }, {
-        timeout: OPENROUTER_TIMEOUT_MS,
+        timeout: 60000,
         headers: {
-            'Authorization': `Bearer ${openrouterApiKey}`,
-            'Content-Type': 'application/json',
-            'HTTP-Referer': 'https://ttrpg.ee',
-            'X-Title': 'TTRPG Librarian Bot'
+            'Authorization': `Bearer ${deepseekApiKey}`,
+            'Content-Type': 'application/json'
         }
     });
 }
 
-async function queryOpenRouterGuarded(systemMessage, userPrompt) {
+async function queryDeepSeekGuarded(systemMessage, userPrompt) {
     const messages = [
         { role: 'system', content: systemMessage },
         { role: 'user', content: userPrompt }
     ];
-    let budget = OPENROUTER_MAX_TOKENS;
-    let response = await postOpenRouter(messages, budget);
+    const budget = 16384;
+    let response = await postDeepSeek(messages, budget);
     let choice = (response.data && response.data.choices && response.data.choices[0]) || {};
     let text = (choice.message && choice.message.content) || '';
-    if (!text && choice.finish_reason === 'length' && budget * 2 <= 32768) {
-        console.warn(`[YouTube Summary] OpenRouter returned empty content at max_tokens=${budget} — retrying with ${budget * 2}`);
-        budget *= 2;
-        response = await postOpenRouter(messages, budget);
-        choice = (response.data && response.data.choices && response.data.choices[0]) || {};
-        text = (choice.message && choice.message.content) || '';
-    }
-    if (!text) throw new Error(`OpenRouter returned empty response (finish=${choice.finish_reason || 'unknown'})`);
+    if (!text) throw new Error(`DeepSeek returned empty response (finish=${choice.finish_reason || 'unknown'})`);
     let finishReason = choice.finish_reason;
     let lastChunk = text;
     let continuation = 0;
-    while (finishReason === 'length' && continuation < OPENROUTER_MAX_CONTINUATIONS && text.length < 200000) {
+    const maxContinuations = 2;
+    while (finishReason === 'length' && continuation < maxContinuations && text.length < 200000) {
         continuation += 1;
-        console.warn(`[YouTube Summary] OpenRouter truncated at max_tokens=${budget} — continuing ${continuation}/${OPENROUTER_MAX_CONTINUATIONS}`);
+        console.warn(`[YouTube Summary] DeepSeek truncated at max_tokens=${budget} — continuing ${continuation}/${maxContinuations}`);
         messages.push({ role: 'assistant', content: lastChunk });
-        messages.push({ role: 'user', content: OPENROUTER_CONTINUE_PROMPT });
-        const contResponse = await postOpenRouter(messages, budget);
+        messages.push({ role: 'user', content: CONTINUE_PROMPT });
+        const contResponse = await postDeepSeek(messages, budget);
         const contChoice = (contResponse.data && contResponse.data.choices && contResponse.data.choices[0]) || {};
         const contText = (contChoice.message && contChoice.message.content) || '';
         if (!contText) break;
@@ -136,7 +121,7 @@ async function queryOpenRouterGuarded(systemMessage, userPrompt) {
         finishReason = contChoice.finish_reason;
     }
     if (finishReason === 'length') {
-        throw new Error(`OpenRouter answer still truncated after ${continuation} continuation(s) (${text.length} chars)`);
+        throw new Error(`DeepSeek answer still truncated after ${continuation} continuation(s) (${text.length} chars)`);
     }
     return text;
 }
@@ -208,52 +193,38 @@ function getQuotaDecision(message) {
 async function callLLM(systemMessage, userPrompt, quotaDecision) {
     let quotaExhaustedNotice = null;
 
-    // Cloud primary: OpenRouter (GLM 5.3 Flash), the same order the RAG path
-    // uses. Empty/cut answers are handled inside the guard; on failure the
-    // request falls through to DeepSeek and then the local Ollama.
-    if (quotaDecision.allowed && openrouterApiKey) {
-        try {
-            const answer = await queryOpenRouterGuarded(systemMessage, userPrompt);
-            return { answer, quotaExhaustedNotice };
-        } catch (openrouterErr) {
-            console.warn(`[YouTube Summary] OpenRouter call failed, falling back to DeepSeek: ${openrouterErr.message}`);
-        }
+    // 1) LOCAL first (owner 2026-12-15: local LLMs by default).
+    try {
+        const ollamaResponse = await axios.post(OLLAMA_URL, {
+            model: OLLAMA_MODEL,
+            system: systemMessage,
+            prompt: userPrompt,
+            stream: false,
+            options: { temperature: 0.4, num_ctx: 32768 }
+        }, { timeout: RAG_OLLAMA_TIMEOUT });
+        const text = ollamaResponse.data.response;
+        if (text && String(text).trim()) return { answer: text, quotaExhaustedNotice };
+        console.warn('[YouTube Summary] Local Ollama returned empty — trying the DeepSeek fallback.');
+    } catch (ollamaErr) {
+        console.warn(`[YouTube Summary] Local Ollama failed (${ollamaErr.message}); trying the DeepSeek fallback.`);
     }
 
+    // 2) DeepSeek fallback — quota-gated so a dead local engine cannot turn
+    //    into unbounded cloud spend.
     if (quotaDecision.allowed && deepseekApiKey) {
         try {
-            const deepseekResponse = await axios.post(DEEPSEEK_API_URL, {
-                model: DEEPSEEK_MODEL,
-                messages: [
-                    { role: 'system', content: systemMessage },
-                    { role: 'user', content: userPrompt }
-                ],
-                stream: false,
-                temperature: 0.4
-            }, {
-                timeout: 30000,
-                headers: {
-                    'Authorization': `Bearer ${deepseekApiKey}`,
-                    'Content-Type': 'application/json'
-                }
-            });
-            return { answer: deepseekResponse.data.choices[0].message.content, quotaExhaustedNotice };
+            const answer = await queryDeepSeekGuarded(systemMessage, userPrompt);
+            return { answer, quotaExhaustedNotice };
         } catch (deepseekErr) {
-            console.warn(`[YouTube Summary] DeepSeek call failed, falling back to local Ollama: ${deepseekErr.message}`);
+            console.warn(`[YouTube Summary] DeepSeek fallback failed: ${deepseekErr.message}`);
         }
     } else if (!quotaDecision.allowed && quotaDecision.used >= quotaDecision.limit) {
         const inMs = Math.max(0, (quotaDecision.resetAt || 0) - Date.now());
         quotaExhaustedNotice = `*The Librarian mutters that the brighter shelves are dim for now — only the local archives are within reach. (Resets in ${formatDuration(inMs)})*`;
     }
 
-    const ollamaResponse = await axios.post(OLLAMA_URL, {
-        model: OLLAMA_MODEL,
-        system: systemMessage,
-        prompt: userPrompt,
-        stream: false,
-        options: { temperature: 0.4, num_ctx: 32768 }
-    }, { timeout: RAG_OLLAMA_TIMEOUT });
-    return { answer: ollamaResponse.data.response, quotaExhaustedNotice };
+    // Both engines failed — surface the error to the caller's graceful path.
+    throw new Error('LLM unavailable: local engine and DeepSeek fallback both failed');
 }
 
 async function handleYoutubeSummary(client, message, query, videoId) {

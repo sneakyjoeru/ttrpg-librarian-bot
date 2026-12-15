@@ -187,7 +187,6 @@ const FALLBACK_ROASTS = [
 // --- TOKEN LOADING ---
 let token = '';
 let deepseekApiKey = '';
-let openrouterApiKey = '';
 let braveSearchApiKey = '';
 let geminiApiKey = '';
 if (fs.existsSync(SECRETS_PATH)) {
@@ -199,10 +198,6 @@ if (fs.existsSync(SECRETS_PATH)) {
     const deepseekMatch = phpCode.match(/\$deepseek_api_key\s*=\s*['"]([^'"]+)['"]/);
     if (deepseekMatch) {
         deepseekApiKey = deepseekMatch[1];
-    }
-    const openrouterMatch = phpCode.match(/\$openrouter_api_key\s*=\s*['"]([^'"]+)['"]/);
-    if (openrouterMatch) {
-        openrouterApiKey = openrouterMatch[1];
     }
     // Google AI Studio API key (Gemini decision model, https://aistudio.google.com).
     // $gemini_api_key_discord_bots is the "Discord Bots" key (owner 2026-12-15);
@@ -232,9 +227,6 @@ if (!token) {
 if (!deepseekApiKey && process.env.DEEPSEEK_API_KEY) {
     deepseekApiKey = process.env.DEEPSEEK_API_KEY;
 }
-if (!openrouterApiKey && process.env.OPENROUTER_API_KEY) {
-    openrouterApiKey = process.env.OPENROUTER_API_KEY;
-}
 if (!geminiApiKey && process.env.GEMINI_API_KEY) {
     geminiApiKey = process.env.GEMINI_API_KEY;
 }
@@ -245,21 +237,6 @@ const DEEPSEEK_API_URL = process.env.DEEPSEEK_API_URL || 'https://api.deepseek.c
 // `deepseek-reasoner` are still routed to V4.1-Flash for compatibility but are
 // on their way out — always use the canonical name.
 const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL || 'deepseek-flash';
-
-// OpenRouter (OpenAI-compatible) — cloud fallback that sits IN FRONT of DeepSeek
-// on the quota path (owner request 2026-10-26; model switched to GLM 5.3 Flash
-// 2026-12-01): OpenRouter GLM 5.3 Flash → DeepSeek
-// V4.1 Flash → local Ollama. Key: $openrouter_api_key in secrets_discord.php or
-// OPENROUTER_API_KEY. Skipped automatically when no key is configured.
-const OPENROUTER_API_URL = process.env.OPENROUTER_API_URL || 'https://openrouter.ai/api/v1/chat/completions';
-const OPENROUTER_MODEL = process.env.OPENROUTER_MODEL || 'z-ai/glm-5.3-flash';
-// GLM 5.3 Flash answers in reasoning mode: the hidden reasoning is billed from
-// this same budget, and 4096 made the large video-transcript prompts come back
-// empty. 16384 leaves room for reasoning + answer (heyrobot measured the same
-// failure at 8192 on 2026-12-01); the transcript path doubles it once more when
-// an answer ends with finish_reason="length" and no content.
-const OPENROUTER_MAX_TOKENS = parseInt(process.env.OPENROUTER_MAX_TOKENS || '16384', 10);
-const OPENROUTER_TIMEOUT_MS = parseInt(process.env.OPENROUTER_TIMEOUT_MS || '90000', 10);
 
 // Google AI Studio (Gemini) — the DECISION model for moderation decisions
 // (newbie-scanner solicitation review, owner 2026-12-15): a cheap, fast cloud
@@ -509,12 +486,7 @@ module.exports = {
     deepseekApiKey,
     DEEPSEEK_API_URL,
     DEEPSEEK_MODEL,
-    openrouterApiKey,
     braveSearchApiKey,
-    OPENROUTER_API_URL,
-    OPENROUTER_MODEL,
-    OPENROUTER_MAX_TOKENS,
-    OPENROUTER_TIMEOUT_MS,
     // Google AI Studio (Gemini) — decision model
     GEMINI_MODEL,
     GEMINI_API_URL,

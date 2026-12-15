@@ -182,10 +182,32 @@ const IMG = [{ name: 'bonus.png', size: 12345, contentType: 'image/png' }];
 
     console.log('@everyone rate-limit trigger (pure)');
     const t5 = Date.now();
-    await test('5 @everyone in 5m, all identical → burst', () => {
-        const msgs = [0, 1, 2, 3, 4].map(i => ({ k: 'K', c: `c${i % 2}`, m: `m${i}`, t: t5 - i * 1000, e: true }));
+    await test('5 @everyone in 5m across >4 channels, all identical → burst', () => {
+        const msgs = [0, 1, 2, 3, 4].map(i => ({ k: 'K', c: `c${i}`, m: `m${i}`, t: t5 - i * 1000, e: true }));
         const b = antispam.findMentionBurst(msgs, t5);
-        assert.ok(b && b.count === 5);
+        assert.ok(b && b.count === 5 && b.channels.size === 5);
+    });
+    await test('@everyone burst in <=4 channels → no burst (owner: more than 4 channels)', () => {
+        const msgs = [0, 1, 2, 3].map(i => ({ k: 'K', c: `c${i}`, m: `m${i}`, t: t5 - i * 1000, e: true }));
+        assert.strictEqual(antispam.findMentionBurst(msgs, t5), null);
+    });
+    await test('@everyone burst with similar (not identical) texts → burst, similar=true', () => {
+        const msgs = [
+            { k: 'check my new art@everyone', c: 'c1', m: 'm1', t: t5, e: true },
+            { k: 'check my new artwork@everyone', c: 'c2', m: 'm2', t: t5 - 1000, e: true },
+            { k: 'check my new drawings@everyone', c: 'c3', m: 'm3', t: t5 - 2000, e: true },
+            { k: 'check my new art pieces@everyone', c: 'c4', m: 'm4', t: t5 - 3000, e: true },
+            { k: 'check my new art shop@everyone', c: 'c5', m: 'm5', t: t5 - 4000, e: true },
+        ];
+        const b = antispam.findMentionBurst(msgs, t5);
+        assert.ok(b && b.similar === true, 'similar texts still count');
+    });
+    await test('fast duplicate: 3 identical in 2m → burst', () => {
+        const msgs = [0, 1, 2].map(i => ({ k: 'K', c: `c${i % 2}`, m: `m${i}`, t: t5 - i * 1000, e: false }));
+        const b = antispam.findFastDuplicateBurst(msgs, t5);
+        assert.ok(b && b.count === 3);
+        const spread = [0, 1, 2].map(i => ({ k: 'K', c: 'c1', m: `m${i}`, t: t5 - i * 3 * 60 * 1000, e: false }));
+        assert.strictEqual(antispam.findFastDuplicateBurst(spread, t5), null, '3 min apart is outside the 2m window');
     });
     await test('4 @everyone in 5m → no burst', () => {
         const msgs = [0, 1, 2, 3].map(i => ({ k: 'K', c: 'c1', m: `m${i}`, t: t5 - i * 1000, e: true }));
@@ -333,12 +355,31 @@ const IMG = [{ name: 'bonus.png', size: 12345, contentType: 'image/png' }];
         assert.strictEqual(w8.deleted.length, 5, 'c1 counted once despite two dispatches');
     });
 
-    await test('state persisted to data/antispam.json', () => {
+    await test('state: finished actions are not remembered, failed ban keeps a pending record', async () => {
         const st = JSON.parse(fs.readFileSync(path.join(tmp, 'data', 'antispam.json'), 'utf8'));
-        assert.strictEqual(st.users[`${G}:fresh`].status, 'banned');
-        assert.strictEqual(st.users[`${G}:vet`].status, 'timedout');
-        assert.ok(st.users[`${G}:vet`].timedOutUntil > Date.now());
-        assert.strictEqual(st.users[`${G}:fresh`].msgs.length, 0, 'msgs cleared after ban');
+        // A later message starts a fresh tracking entry; what must NOT survive
+        // is the banned/timed-out STATUS (owner: "banned entities mustn't be
+        // remembered if processing finished").
+        const fresh = st.users[`${G}:fresh`];
+        assert.ok(!fresh || (fresh.status !== 'banned' && !fresh.pending), 'banned status is not remembered');
+        const vet = st.users[`${G}:vet`];
+        assert.ok(!vet || (vet.status !== 'timedout' && !vet.pending), 'timed-out status is not remembered');
+        // A FAILED ban (missing permission) keeps a pending record for resume.
+        const wf = makeWorld();
+        wf.guild.members.ban = async () => { const e = new Error('Missing Permissions'); e.code = 50013; throw e; };
+        wf.join('nofail', Date.now());
+        for (let i = 1; i <= 5; i++) await antispam.handleAntispamMessage(wf.client, wf.msg('nofail', 'JOIN MY SERVER free codes', `c${i}`));
+        const st2 = JSON.parse(fs.readFileSync(path.join(tmp, 'data', 'antispam.json'), 'utf8'));
+        const entry = st2.users[`${G}:nofail`];
+        assert.ok(entry && entry.pending, 'failed ban leaves a pending record');
+        assert.strictEqual(entry.pending.action, 'ban');
+        assert.ok(entry.pending.expiresAt > Date.now(), 'pending window is open');
+        // Resume with working permissions finishes the action and forgets it.
+        wf.guild.members.ban = async (uid) => { wf.bans.push({ uid }); };
+        await antispam.resumePendingAntispam(Object.assign(wf.client, { isReady: () => true, guilds: { cache: new Map([[G, wf.guild]]), fetch: async () => wf.guild } }));
+        const st3 = JSON.parse(fs.readFileSync(path.join(tmp, 'data', 'antispam.json'), 'utf8'));
+        assert.strictEqual(st3.users[`${G}:nofail`], undefined, 'resumed ban is forgotten once finished');
+        assert.ok(wf.modlog.some(p => p.content.includes('completed after retry')), 'modlog reports the resumed ban');
     });
 
     process.chdir(cwd);

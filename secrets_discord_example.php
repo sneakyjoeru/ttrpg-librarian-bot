@@ -13,7 +13,7 @@ $token         = '';   // This is the Bot Token (keep this very secure)
 $client_id     = '';
 $client_secret = '';
 $deepseek_api_key   = ''; // DeepSeek API key (cloud model)
-$openrouter_api_key = ''; // optional: OpenRouter key, cloud fallback ahead of DeepSeek (GPT-6 Luna)
+$gemini_api_key_discord_bots = ''; // optional: Google AI Studio DECISION-model key (moderation verdicts only, never a general LLM)
 
 /**
  * Security Note: 

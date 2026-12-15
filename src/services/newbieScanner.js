@@ -44,6 +44,7 @@ const {
     // Google AI Studio (Gemini) decision model
     geminiApiKey,
     GEMINI_API_URL,
+    GEMINI_MODEL,
     GEMINI_TIMEOUT_MS,
 } = require('../config');
 
@@ -224,6 +225,9 @@ async function confirmWithLLM(earlier, last) {
                     temperature: 0,
                     maxOutputTokens: 400,
                     responseMimeType: 'application/json',
+                    // Thinking tokens eat the 400-token output budget and
+                    // truncate the JSON verdict; the decision needs no reasoning.
+                    thinkingConfig: { thinkingBudget: 0 },
                 },
             }, {
                 timeout: GEMINI_TIMEOUT_MS,
@@ -234,9 +238,10 @@ async function confirmWithLLM(earlier, last) {
             const geminiMatch = geminiText.match(/\{[\s\S]*\}/);
             if (!geminiMatch) throw new Error(`unparseable reply: ${geminiText.slice(0, 120)}`);
             const parsed = JSON.parse(geminiMatch[0]);
-            console.log('[NewbieScanner] Decision by Gemini decision model (gemini-flash-latest).');
+            console.log(`[NewbieScanner] Decision by Gemini decision model (${GEMINI_MODEL}).`);
             return {
                 ok: true,
+                backend: 'gemini',
                 estoniaConnection: parsed.estonia_connection === true,
                 estoniaEvidence: String(parsed.estonia_evidence || '').slice(0, 200),
                 solicitation: parsed.solicitation === true,
@@ -269,6 +274,7 @@ async function confirmWithLLM(earlier, last) {
         const parsed = JSON.parse(m[0]);
         return {
             ok: true,
+            backend: 'deepseek',
             estoniaConnection: parsed.estonia_connection === true,
             estoniaEvidence: String(parsed.estonia_evidence || '').slice(0, 200),
             solicitation: parsed.solicitation === true,
@@ -509,13 +515,14 @@ async function _processMessage(client, message, key) {
         // still fails, admins are pinged in #modlog instead.
         let llm = await confirmWithLLM(earlierTexts, text);
         if (!llm.ok) llm = await confirmWithLLM(earlierTexts, text);
+        const judge = llm.backend === 'gemini' ? 'Gemini decision model' : 'DeepSeek';
         if (llm.ok && llm.estoniaConnection) {
-            qualify(`DeepSeek: Estonia connection — ${llm.estoniaEvidence || 'confirmed'}`);
+            qualify(`${judge}: Estonia connection — ${llm.estoniaEvidence || 'confirmed'}`);
             return false;
         }
         let banWhy = null;
         if (llm.ok && llm.solicitation) {
-            banWhy = `art-commission / money solicitation, no Tallinn/Estonia link in ${entry.count} message(s) (keywords: ${score.categories.join(', ')}; DeepSeek reviewed all ${entry.count}: ${llm.reason || 'confirmed'})`;
+            banWhy = `art-commission / money solicitation, no Tallinn/Estonia link in ${entry.count} message(s) (keywords: ${score.categories.join(', ')}; ${judge} reviewed all ${entry.count}: ${llm.reason || 'confirmed'})`;
         }
         if (banWhy) {
             entry.status = 'banned';
@@ -527,7 +534,7 @@ async function _processMessage(client, message, key) {
             _save();
             return true;
         }
-        const note = llm.ok ? `DeepSeek says not solicitation: ${llm.reason}` : `DeepSeek unavailable (${llm.error}) — needs a human decision`;
+        const note = llm.ok ? `${judge} says not solicitation: ${llm.reason}` : `Decision model unavailable (${llm.error}) — needs a human decision`;
         console.log(`[NewbieScanner] ${tag} flagged but not banned — ${note}.`);
         await _postModlog(client,
             `🔎 Newbie scanner flagged ${message.author.tag} (<@${message.author.id}>) in <#${message.channel.id}> but did **not** ban — ${note} ` +
