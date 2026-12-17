@@ -2056,8 +2056,16 @@ async function handleInstagramMessage(client, message, instagramUrl, remadeConte
                     if (attachments.length > 10 && placeholder.sentMsg) {
                         try {
                             const overflowThread = await placeholder.sentMsg.startThread({ name: '📎 Remaining media', autoArchiveDuration: 1440 });
-                            await overflowThread.send({ files: attachments.slice(10) });
-                            console.log(`[Instagram Interceptor] Posted ${attachments.length - 10} overflow media item(s) to thread ${overflowThread.id}.`);
+                            // Re-runs on the same post must not stack overflow messages.
+                            const existingMsgs = await overflowThread.messages.fetch({ limit: 10 }).catch(() => null);
+                            const firstOverflowName = (attachments[10] && attachments[10].name) || '';
+                            const dupOverflow = existingMsgs && existingMsgs.find(m => m.attachments && m.attachments.size > 0 && (m.attachments.first().name || '') === firstOverflowName);
+                            if (dupOverflow) {
+                                console.log(`[Instagram Interceptor] Overflow media already in thread ${overflowThread.id} — skipping re-post.`);
+                            } else {
+                                await overflowThread.send({ files: attachments.slice(10) });
+                                console.log(`[Instagram Interceptor] Posted ${attachments.length - 10} overflow media item(s) to thread ${overflowThread.id}.`);
+                            }
                         } catch (restErr) {
                             console.error('[Instagram Interceptor] Overflow media thread post failed:', restErr.message);
                         }

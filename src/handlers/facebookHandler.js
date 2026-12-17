@@ -641,8 +641,16 @@ async function handleFacebookMessage(client, message, facebookUrl, remadeContent
                     if (overflowMedia.length > 0 && placeholder.sentMsg) {
                         try {
                             const overflowThread = await placeholder.sentMsg.startThread({ name: '📎 Remaining media', autoArchiveDuration: 1440 });
-                            await overflowThread.send({ files: overflowMedia });
-                            console.log(`[Facebook Interceptor] Posted ${overflowMedia.length} overflow media item(s) to thread ${overflowThread.id}.`);
+                            // Re-runs on the same post must not stack overflow messages.
+                            const existingMsgs = await overflowThread.messages.fetch({ limit: 10 }).catch(() => null);
+                            const firstOverflowName = (overflowMedia[0] && overflowMedia[0].name) || '';
+                            const dupOverflow = existingMsgs && existingMsgs.find(m => m.attachments && m.attachments.size > 0 && (m.attachments.first().name || '') === firstOverflowName);
+                            if (dupOverflow) {
+                                console.log(`[Facebook Interceptor] Overflow media already in thread ${overflowThread.id} — skipping re-post.`);
+                            } else {
+                                await overflowThread.send({ files: overflowMedia });
+                                console.log(`[Facebook Interceptor] Posted ${overflowMedia.length} overflow media item(s) to thread ${overflowThread.id}.`);
+                            }
                         } catch (restErr) {
                             console.error('[Facebook Interceptor] Overflow media thread post failed:', restErr.message);
                         }
