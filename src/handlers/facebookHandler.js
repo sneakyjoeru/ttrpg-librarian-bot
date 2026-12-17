@@ -632,7 +632,21 @@ async function handleFacebookMessage(client, message, facebookUrl, remadeContent
 
                     // Librarian bot has no OCR/translation pipeline: post the media and
                     // finalize the placeholder immediately (clear the ⏳ indicator).
-                    await updateWorkingPlaceholder(placeholder, currentText, attachments, true, effectiveFileLimit, fallbackContent);
+                    // Owner rule 2026-12-17 (heyrobot + librarian): more than 10
+                    // media — the first 10 stay on the message, the rest go into a
+                    // thread on that message.
+                    const overflowMedia = attachments.length > 10 ? attachments.slice(10) : [];
+                    const mainMedia = overflowMedia.length > 0 ? attachments.slice(0, 10) : attachments;
+                    await updateWorkingPlaceholder(placeholder, currentText, mainMedia, true, effectiveFileLimit, fallbackContent);
+                    if (overflowMedia.length > 0 && placeholder.sentMsg) {
+                        try {
+                            const overflowThread = await placeholder.sentMsg.startThread({ name: '📎 Remaining media', autoArchiveDuration: 1440 });
+                            await overflowThread.send({ files: overflowMedia });
+                            console.log(`[Facebook Interceptor] Posted ${overflowMedia.length} overflow media item(s) to thread ${overflowThread.id}.`);
+                        } catch (restErr) {
+                            console.error('[Facebook Interceptor] Overflow media thread post failed:', restErr.message);
+                        }
+                    }
                     await finalizePlaceholderClean(placeholder, currentText, true);
                     job.success({ stage: 'facebook_repost', media: attachments.length, source: successfulSource });
                 } else if (placeholder && placeholder.sentMsg && placeholder.sentMsg.attachments && placeholder.sentMsg.attachments.size > 0) {

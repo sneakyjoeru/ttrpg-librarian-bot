@@ -2042,9 +2042,25 @@ async function handleInstagramMessage(client, message, instagramUrl, remadeConte
                         // this post. Say so instead of dressing the cover up as the
                         // video; the link still plays it for anyone who can watch it.
                         const unavailableText = cleanedRemadeContent.replace(instagramUrl, `Video is unavailable for embedding.\n<${standardUrl}>`);
-                        await updateWorkingPlaceholder(placeholder, unavailableText, attachments, true, effectiveFileLimit, fallbackContent);
+                        // Owner rule 2026-12-17 (heyrobot + librarian): more than 10
+                        // media — the first 10 stay on the message, the rest go into a
+                        // thread on that message.
+                        const overflowMedia = attachments.length > 10 ? attachments.slice(10) : [];
+                        const mainMedia = overflowMedia.length > 0 ? attachments.slice(0, 10) : attachments;
+                        await updateWorkingPlaceholder(placeholder, unavailableText, mainMedia, true, effectiveFileLimit, fallbackContent);
                     } else {
-                        await updateWorkingPlaceholder(placeholder, successText, attachments, true, effectiveFileLimit, fallbackContent);
+                        const overflowMedia = attachments.length > 10 ? attachments.slice(10) : [];
+                        const mainMedia = overflowMedia.length > 0 ? attachments.slice(0, 10) : attachments;
+                        await updateWorkingPlaceholder(placeholder, successText, mainMedia, true, effectiveFileLimit, fallbackContent);
+                    }
+                    if (attachments.length > 10 && placeholder.sentMsg) {
+                        try {
+                            const overflowThread = await placeholder.sentMsg.startThread({ name: '📎 Remaining media', autoArchiveDuration: 1440 });
+                            await overflowThread.send({ files: attachments.slice(10) });
+                            console.log(`[Instagram Interceptor] Posted ${attachments.length - 10} overflow media item(s) to thread ${overflowThread.id}.`);
+                        } catch (restErr) {
+                            console.error('[Instagram Interceptor] Overflow media thread post failed:', restErr.message);
+                        }
                     }
                 } else if (placeholder && placeholder.sentMsg && placeholder.sentMsg.attachments && placeholder.sentMsg.attachments.size > 0) {
                     // Download failed but the message ALREADY carries media (e.g.
