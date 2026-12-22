@@ -253,6 +253,18 @@ for _igvm_env in "${IG_VM_ENV_FILE:-}" "$HOME/android-vm/ig-vm-librarian.env" "/
     fi
 done
 
+# Local LLM tier (src/services/llmChain.js). Optional env file OUTSIDE the repo,
+# mode 600, provides BRAIN_LLM_API_URL / BRAIN_LLM_MODEL / BRAIN_LLM_TIMEOUT_MS.
+# Absent => the tier stays off and the cloud APIs answer. LLM_ENV_FILE overrides the path.
+_llm_env_user="${SUDO_USER:-sneakyjoe}"
+for _llm_env in "${LLM_ENV_FILE:-}" "$HOME/librarian-llm.env" "/home/${_llm_env_user}/librarian-llm.env"; do
+    if [ -n "$_llm_env" ] && [ -f "$_llm_env" ]; then
+        . "$_llm_env"
+        echo "[deploy] Local LLM tier: env from $_llm_env (model: ${BRAIN_LLM_MODEL:-default})"
+        break
+    fi
+done
+
 LOCKFILE="rebuild.lock"
 acquire_lock() {
     while true; do
@@ -461,6 +473,9 @@ $SUDO docker run -d --name librarian-bot --restart unless-stopped $ollama_networ
     -e TRANSCODER_CONTAINER \
     -e BROWSER_BOT_WS="${BROWSER_BOT_WS:-ws://browser-bot:3000}" \
     -e DEEPSEEK_MODEL="${DEEPSEEK_MODEL:-deepseek-flash}" \
+    -e BRAIN_LLM_API_URL="${BRAIN_LLM_API_URL:-}" \
+    -e BRAIN_LLM_MODEL="${BRAIN_LLM_MODEL:-}" \
+    -e BRAIN_LLM_TIMEOUT_MS="${BRAIN_LLM_TIMEOUT_MS:-}" \
     -e IG_VM_URL="${IG_VM_URL:-}" \
     -e IG_VM_TOKEN="${IG_VM_TOKEN:-}" \
     -e IG_VM_GUILD_IDS="${IG_VM_GUILD_IDS:-}" \
