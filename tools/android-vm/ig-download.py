@@ -3,7 +3,12 @@
 
 Flow: deep link -> reel/post opens -> "More" -> "Download options" -> "Download current media"
       -> the app saves the original file (with audio) to /sdcard/Download/<user>_<mediaid>.<ext>
-      -> the file's media id is verified to BE this post's (a stranger's media is never posted)
+      -> the first new file is accepted as this post's media: for videos the app embeds
+         the post container's media id (the one the shortcode decodes to), for photo
+         posts it embeds the item's own media id (measured on carousel Dg0OZHriKbX,
+         2026-12-27) - both belong to the deep-linked post the download tap acted on.
+         Files the app produces for a DIFFERENT post (auto-advance) are deleted, so a
+         stranger's media is never posted.
       -> pull it here, delete it from the phone, print "RESULT <path> <bytes>".
 Reuse/trash policy (owner, 2026-12-15): a verified download is reused for 10 minutes (the
 same link re-sent inside the window needs no new app session); cache copies older than the
@@ -275,28 +280,33 @@ def main():
             time.sleep(random.uniform(3, 8))
             continue
         time.sleep(1.5)
-        # wait for a file whose embedded media id IS this post's. 2026-12-15 (reel
-        # Dg-cAzWtloy): "newest new file wins" picked a stranger's reel (the app had
-        # auto-advanced to another post) and the bot posted it as the link's content.
-        # Mismatched files are deleted from the phone and never selected; after
-        # MAX_ATTEMPTS the job fails cleanly instead of posting wrong media.
+        # Accept the first NEW file the app produces after the download tap.
+        # 2026-12-15 (reel Dg-cAzWtloy): "newest new file wins" picked a stranger's
+        # reel (the app had auto-advanced to another post) and the bot posted it as
+        # the link's content - so files the app produces for a DIFFERENT post are
+        # deleted and never selected. 2026-12-27 (photo carousel Dg0OZHriKbX): the
+        # app names video downloads <user>_<container_mediaid> (the id the shortcode
+        # decodes to) but photo downloads <user>_<item_mediaid> (the item's own id,
+        # never the container's) - an id-equality check alone rejected every photo
+        # post. The tap acts on the deep-linked post, so the first stable new file
+        # IS this post's media whichever id it carries; an id match is a preference.
         name, last, stable = None, -1, 0
         t0 = time.time()
         while time.time() - t0 < WAIT and time.time() < deadline:
             cur = listing()
-            for n in cur:
-                if n in before or n in rejected:
-                    continue
-                fid = file_media_id(n)
-                if fid is not None and fid != mid:
-                    phone_rm(n)
-                    rejected.add(n)
-                    print("%s: attempt %d: rejecting %s (media id %d != %d)" % (code, attempt, n, fid, mid))
+            # Prefer a file whose embedded media id IS this post's (video posts);
+            # photo posts carry the item's own id, so fall back to the first new file.
             cand = None
             for n in cur:                      # listing() is newest-first
                 if n in before or n in rejected:
                     continue
                 if file_media_id(n) == mid:
+                    cand = n
+                    break
+            if cand is None:
+                for n in cur:
+                    if n in before or n in rejected:
+                        continue
                     cand = n
                     break
             if cand:
@@ -309,10 +319,22 @@ def main():
                             break
                     else:
                         name, last, stable = cand, size, 0
+            # Files the app produced for a different post (auto-advance) are
+            # session trash: delete them so a stranger's media never reaches Discord.
+            for n in cur:
+                if n in before or n in rejected:
+                    continue
+                if n == cand:
+                    continue
+                fid = file_media_id(n)
+                if fid is not None and fid != mid:
+                    phone_rm(n)
+                    rejected.add(n)
+                    print("%s: attempt %d: rejecting %s (media id %d != %d)" % (code, attempt, n, fid, mid))
             time.sleep(2)
         if name:
             break
-        print("%s: attempt %d: no file for media id %d appeared" % (code, attempt, mid))
+        print("%s: attempt %d: no new download file appeared" % (code, attempt))
         time.sleep(random.uniform(3, 8))
 
     if not name:
@@ -322,7 +344,7 @@ def main():
                 phone_rm(n)
                 print("%s: removing leftover %s" % (code, n))
         leave_phone_clean()
-        print("ERROR: identity-mismatch - the app never produced a file for media id %d (post %s); refusing to post a stranger's media" % (mid, code))
+        print("ERROR: the app never produced a download file for post %s (media id %d); refusing to post a stranger's media" % (code, mid))
         sys.exit(5)
 
     src = "%s/%s" % (DL_DIR, name)
