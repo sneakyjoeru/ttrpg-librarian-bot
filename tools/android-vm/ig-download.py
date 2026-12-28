@@ -3,12 +3,12 @@
 
 Flow: deep link -> reel/post opens -> "More" -> "Download options" -> "Download current media"
       -> the app saves the original file (with audio) to /sdcard/Download/<user>_<mediaid>.<ext>
-      -> the first new file is accepted as this post's media: for videos the app embeds
-         the post container's media id (the one the shortcode decodes to), for photo
-         posts it embeds the item's own media id (measured on carousel Dg0OZHriKbX,
-         2026-12-27) - both belong to the deep-linked post the download tap acted on.
-         Files the app produces for a DIFFERENT post (auto-advance) are deleted, so a
-         stranger's media is never posted.
+      -> acceptance (2026-12-29, reel DgxiQ5YiuHi): VIDEO posts accept only a new file
+         whose embedded media id equals the shortcode's id (the app names video
+         downloads <user>_<container_mediaid>); mismatched files are deleted and the
+         session cold-retries. PHOTO posts keep the first-stable-new-file rule because
+         the app names them <user>_<item_mediaid> (the item's own id, measured on
+         carousel Dg0OZHriKbX, 2026-12-27). A stranger's media is never posted.
       -> pull it here, delete it from the phone, print "RESULT <path> <bytes>".
 Reuse/trash policy (owner, 2026-12-15): a verified download is reused for 10 minutes (the
 same link re-sent inside the window needs no new app session); cache copies older than the
@@ -218,6 +218,7 @@ def main():
     url = "https://instagram.com/%s/%s/" % (kind_from(sys.argv[1]), code)
     mid = media_id(code)
     print("%s: target media id %d" % (code, mid))
+    strict = kind_from(sys.argv[1]) in ("reel", "tv")   # video posts: the filename carries the container id
 
     def tap_text(label, tries=8, what="UI element"):
         """poll the UI until a node whose text/content-desc contains label appears, then tap it"""
@@ -294,21 +295,45 @@ def main():
         t0 = time.time()
         while time.time() - t0 < WAIT and time.time() < deadline:
             cur = listing()
-            # Prefer a file whose embedded media id IS this post's (video posts);
-            # photo posts carry the item's own id, so fall back to the first new file.
+            rej_before = len(rejected)
             cand = None
-            for n in cur:                      # listing() is newest-first
-                if n in before or n in rejected:
-                    continue
-                if file_media_id(n) == mid:
-                    cand = n
-                    break
-            if cand is None:
+            if strict:
+                # 2026-12-29 (reel DgxiQ5YiuHi): the app auto-advanced to a stranger's
+                # reel; its file stabilised first and the first-new-file fallback
+                # accepted it before the id sweep ever ran. Video filenames carry the
+                # container id, so sweep mismatches FIRST and accept only id matches.
                 for n in cur:
                     if n in before or n in rejected:
                         continue
-                    cand = n
+                    fid = file_media_id(n)
+                    if fid != mid:
+                        phone_rm(n)
+                        rejected.add(n)
+                        print("%s: attempt %d: rejecting %s (media id %s != %d)" % (code, attempt, n, fid, mid))
+                for n in cur:
+                    if n in before or n in rejected:
+                        continue
+                    if file_media_id(n) == mid:
+                        cand = n
+                        break
+                if cand is None and len(rejected) > rej_before:
+                    print("%s: attempt %d: app downloaded a different post; cold-retry" % (code, attempt))
                     break
+            else:
+                # Prefer a file whose embedded media id IS this post's (video posts);
+                # photo posts carry the item's own id, so fall back to the first new file.
+                for n in cur:                      # listing() is newest-first
+                    if n in before or n in rejected:
+                        continue
+                    if file_media_id(n) == mid:
+                        cand = n
+                        break
+                if cand is None:
+                    for n in cur:
+                        if n in before or n in rejected:
+                            continue
+                        cand = n
+                        break
             if cand:
                 size = dl_size("%s/%s" % (DL_DIR, cand))
                 if size > 10000:
@@ -319,18 +344,19 @@ def main():
                             break
                     else:
                         name, last, stable = cand, size, 0
-            # Files the app produced for a different post (auto-advance) are
-            # session trash: delete them so a stranger's media never reaches Discord.
-            for n in cur:
-                if n in before or n in rejected:
-                    continue
-                if n == cand:
-                    continue
-                fid = file_media_id(n)
-                if fid is not None and fid != mid:
-                    phone_rm(n)
-                    rejected.add(n)
-                    print("%s: attempt %d: rejecting %s (media id %d != %d)" % (code, attempt, n, fid, mid))
+            if not strict:
+                # Files the app produced for a different post (auto-advance) are
+                # session trash: delete them so a stranger's media never reaches Discord.
+                for n in cur:
+                    if n in before or n in rejected:
+                        continue
+                    if n == cand:
+                        continue
+                    fid = file_media_id(n)
+                    if fid is not None and fid != mid:
+                        phone_rm(n)
+                        rejected.add(n)
+                        print("%s: attempt %d: rejecting %s (media id %d != %d)" % (code, attempt, n, fid, mid))
             time.sleep(2)
         if name:
             break
@@ -345,6 +371,11 @@ def main():
                 print("%s: removing leftover %s" % (code, n))
         leave_phone_clean()
         print("ERROR: the app never produced a download file for post %s (media id %d); refusing to post a stranger's media" % (code, mid))
+        sys.exit(5)
+
+    if strict and file_media_id(name) != mid:
+        print("ERROR: accepted %s whose media id %s != %d; refusing" % (name, file_media_id(name), mid))
+        leave_phone_clean()
         sys.exit(5)
 
     src = "%s/%s" % (DL_DIR, name)

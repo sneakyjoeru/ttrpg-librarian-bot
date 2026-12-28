@@ -20,6 +20,8 @@ Security (all enforced here, independently of the bot):
   * binds only to IG_VM_BIND (the docker bridge gateway), never 0.0.0.0
   * one extraction at a time (the VM has one screen); at most 3 jobs waiting
   * nothing is run while the Instagram account is flagged BLOCKED / LOGGED_OUT / PENDING (ig_state.py)
+  * video responses are identity-checked before the bot posts them: the extractor's
+    source filename media id must decode to the request's shortcode (owner, 2026-12-29)
 Config: env file (KEY=VALUE lines) given as argv[1], default ~/android-vm/ig-vm-service.env
 """
 import hmac, json, os, re, subprocess, sys, tempfile, threading, time, shutil
@@ -98,6 +100,25 @@ def vm_state():
 def shortcode(url):
     m = re.search(r"/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", url)
     return m.group(1) if m else url.strip("/ ")
+
+
+_DL_AL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+
+def app_media_id(code):
+    """Instagram media id as the app encodes it (shortcode as 6-bit base64 groups) -
+    identical to ig-download.py's media_id(); used by the pre-post identity check."""
+    code = code[:11] if len(code) > 11 else code
+    n = 0
+    for c in code:
+        n = n * 64 + _DL_AL.index(c)
+    return n
+
+
+def file_media_id(name):
+    """media id embedded in a download name <user>_<mediaid>[ (n)].<ext>; None when absent"""
+    m = re.search(r"_(\d{10,25})(?: \(\d+\))?\.[A-Za-z0-9]+$", name)
+    return int(m.group(1)) if m else None
 
 
 def cache_lookup(sc):
@@ -331,12 +352,30 @@ class H(BaseHTTPRequestHandler):
                     if size > MAX_BYTES:
                         result = ("err", 413, {"error": "too-large", "size": size})
                     else:
-                        data = open(path, "rb").read()
                         kind = "video" if fn.endswith(".mp4") else "image"
-                        partial = any(l.startswith("PARTIAL ") for l in lines)          # video truncated to its beginning
-                        partial_audio = any(l.startswith("PARTIAL_AUDIO") for l in lines)  # full video, audio ends early
-                        result = ("ok", {"shortcode": sc, "kind": kind, "filename": fn, "data": data,
-                                         "partial": partial, "partial_audio": partial_audio})
+                        # Pre-post identity check (owner, 2026-12-29, reel DgxiQ5YiuHi):
+                        # the extractor logs "DOWNLOAD <sc> from <phone name>"; for video
+                        # posts that name carries the container media id. If it does not
+                        # match the shortcode's id the app downloaded a stranger's reel -
+                        # fail so the bot never posts it. Photo posts carry the item's
+                        # own id, so the check is video-only.
+                        if kind == "video":
+                            src_name = None
+                            for l in lines:
+                                if l.startswith("DOWNLOAD ") and " from " in l:
+                                    src_name = l.split(" from ", 1)[1].strip()
+                            fid = file_media_id(src_name) if src_name else None
+                            want = app_media_id(sc)
+                            if fid is not None and fid != want:
+                                log("IDENTITY-MISMATCH guild=%s sc=%s file=%s id=%s != %s" % (guild, sc, src_name, fid, want))
+                                result = ("err", 502, {"error": "identity-mismatch",
+                                                       "detail": "%s carries media id %s, shortcode decodes to %s" % (src_name, fid, want)})
+                        if result is None:
+                            data = open(path, "rb").read()
+                            partial = any(l.startswith("PARTIAL ") for l in lines)          # video truncated to its beginning
+                            partial_audio = any(l.startswith("PARTIAL_AUDIO") for l in lines)  # full video, audio ends early
+                            result = ("ok", {"shortcode": sc, "kind": kind, "filename": fn, "data": data,
+                                             "partial": partial, "partial_audio": partial_audio})
             job.result = result
             job.done.set()
             self._send_result(result, "miss")
