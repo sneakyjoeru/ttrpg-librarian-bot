@@ -251,7 +251,7 @@ const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL || 'deepseek-flash';
 // OpenAI-compatible endpoint on the owner's GPU box; empty = tier disabled
 // (the deploy env sets it). Never hardcode the host in the repo.
 const BRAIN_LLM_API_URL = process.env.BRAIN_LLM_API_URL || '';
-const BRAIN_LLM_MODEL = process.env.BRAIN_LLM_MODEL || 'qwen4-35b-a3b-ud-q4_k_xl';
+const BRAIN_LLM_MODEL = process.env.BRAIN_LLM_MODEL || 'qwen4-35b-a3b-creejee';
 const BRAIN_LLM_TIMEOUT_MS = parseInt(process.env.BRAIN_LLM_TIMEOUT_MS || '60000', 10);
 
 // OpenRouter (OpenAI-compatible) — second cloud API tier after DeepSeek.
