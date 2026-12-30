@@ -228,7 +228,8 @@ client.once(Events.ClientReady, async () => {
 
     // Antispam (cross-channel duplicate-message rule): prune stale state and
     // log the active configuration. No catch-up needed — the window is 1 hour.
-    try { antispam.initAntispam(); } catch (err) {
+    // The client is required: without it failed bans/timeouts are never retried.
+    try { antispam.initAntispam(client); } catch (err) {
         console.warn('[Antispam] init failed:', err.message);
     }
 

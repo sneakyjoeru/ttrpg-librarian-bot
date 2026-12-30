@@ -172,6 +172,31 @@ const left = () => [...visible.values()];
         assert.ok(modlog[0].includes('timeout FAILED'));
     });
 
+    await test('a refused timeout is retried on the 5-minute timer until it works, then never again', async () => {
+        const source = fs.readFileSync(path.join(__dirname, '..', 'index-librarian.js'), 'utf8');
+        assert.ok(/antispam\.initAntispam\(client\)/.test(source), 'the bot passes its client, otherwise no timer starts');
+        modlog.length = 0;
+        let refuse = true, timeouts = 0;
+        const m = member(150);
+        m.timeout = async () => { if (refuse) throw new Error('Missing Permissions'); timeouts++; };
+        const g = { ...guild, members: { ...guild.members, cache: new Map([['h', m]]) } };
+        const live = Object.assign(Object.create(client), { isReady: () => true, guilds: { cache: new Map([[guild.id, g]]), fetch: async () => g } });
+        const realSetInterval = global.setInterval;
+        let tick = null, every = 0;
+        global.setInterval = (fn, ms) => { tick = fn; every = ms; return { unref() {} }; };
+        antispam.initAntispam(live); // member "h" is still pending from the test above
+        global.setInterval = realSetInterval;
+        await sleep(20);
+        assert.strictEqual(every, 5 * 60 * 1000);
+        assert.strictEqual(timeouts, 0, 'still refused');
+        refuse = false; // e.g. the bot role was moved up
+        tick(); await sleep(20);
+        assert.strictEqual(timeouts, 1);
+        assert.ok(modlog.at(-1).includes('timeout completed after retry'));
+        tick(); await sleep(20);
+        assert.strictEqual(timeouts, 1, 'done once');
+    });
+
     process.chdir(cwd);
     fs.rmSync(tmp, { recursive: true, force: true });
     console.log(`\n=== ${passed}/${passed + failed} passed ===`);
