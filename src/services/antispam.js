@@ -35,11 +35,17 @@
 // Exempt: bots, webhook messages, members with Administrator/BanMembers or the
 // ADMIN/DM role (same exemption list as the newbie scanner).
 //
+// ONE message never triggers the duplicate rules, however many links it holds
+// (owner 2026-12-30): they count repeated messages, not links. The only
+// single-message ban here is the returning-spammer rule: a member who joined
+// less than ANTISPAM_NEWBIE_DAYS ago posts content that already got somebody
+// banned (see bannedContent.js).
+//
 // State: ./data/antispam.json
-//   { users: { "<guildId>:<userId>": { joinedAt, msgs: [ { k, c, m, t, e } ],
+//   { users: { "<guildId>:<userId>": { joinedAt, msgs: [ { k, c, m, t, e, f } ],
 //     status, timedOutUntil?, bannedAt?, updatedAt } } }
 //   k = message key, c = channel id, m = message id, t = timestamp (ms),
-//   e = mentioned @everyone.
+//   e = mentioned @everyone, f = content fingerprint (bannedContent.js).
 //   msgs is pruned to ANTISPAM_WINDOW_MS on every message and at init.
 //   Banned/timed-out entities are NOT remembered once the action succeeded;
 //   a FAILED ban/timeout is kept as a `pending` record, retried every 5 min
@@ -80,6 +86,7 @@ const {
     OLLAMA_MODEL,
 } = require('../config');
 const axios = require('axios');
+const bannedContent = require('./bannedContent');
 
 const STATE_PATH = path.resolve(process.cwd(), ANTISPAM_STATE_PATH);
 const BAN_DELETE_SECONDS = 7 * 24 * 60 * 60; // Discord maximum for ban-time purge
@@ -412,6 +419,8 @@ function initAntispam(client = null) {
         `${ANTISPAM_DUP_WINDOW_MS / 60000}m (any channels); @everyone >${ANTISPAM_CHANNEL_THRESHOLD}-channel bursts and ` +
         `${FAST_DUP_COUNT}x/${FAST_DUP_WINDOW_MS / 60000}m are decision-model gated → ban (<${ANTISPAM_NEWBIE_DAYS}d tenure) or ` +
         `${ANTISPAM_TIMEOUT_DAYS}d timeout + purge; state pruned (${pruned} stale user(s)).`);
+    console.log(`[Antispam] Returning-spammer rule: ${bannedContent.count()} banned item(s) remembered; ` +
+        `one post by a member who joined <${ANTISPAM_NEWBIE_DAYS}d ago → ban.`);
     if (client) {
         // Resume a ban/timeout whose first attempt failed (missing permissions
         // etc.); the pending record is on disk, so restarts resume it.
@@ -647,6 +656,15 @@ function _pendingRecord(action, why, message, entry, now) {
 // ---------------------------------------------------------------------------
 
 const _userChains = new Map(); // serialise per user: a fast spammer must not race the counter
+// Users banned a moment ago: their messages already in flight must not cause a
+// second ban report through the returning-spammer rule.
+const _justBanned = new Map(); // key -> ban time (ms)
+const JUST_BANNED_MS = 60 * 1000;
+
+/** Tracked messages of one member (bannedContent.js learns from them on a manual ban). */
+function getTrackedMessages(guildId, userId) {
+    return _load().users[_key(guildId, userId)]?.msgs || [];
+}
 
 /**
  * messageCreate hook. Returns true when the author was banned or timed out
@@ -691,11 +709,42 @@ async function _processMessage(client, message, key) {
 
     // Prune tracked message ids older than Discord's 7-day purge window.
     entry.msgs = (entry.msgs || []).filter(m => m.t >= now - TRACK_RETENTION_MS);
+    let tracked = null;
     if (isTrackable(message) && !entry.msgs.some(m => m.m === message.id)) {
-        entry.msgs.push({ k: messageKey(message), c: message.channel.id, m: message.id, t: now, e: mentionsEveryone(message) });
+        tracked = { k: messageKey(message), c: message.channel.id, m: message.id, t: now, e: mentionsEveryone(message) };
+        entry.msgs.push(tracked);
     }
     entry.updatedAt = now;
     _save();
+
+    // Returning-spammer rule. Only a new member's message waits for the image
+    // download; for everybody else the fingerprint is stored in the background
+    // (a moderator may ban them later). The CURRENT join date counts, so a
+    // spammer who left and rejoined is new again.
+    if (tracked) {
+        const pendingFp = bannedContent.fingerprint(client, message).then((fp) => {
+            tracked.f = fp;
+            _save();
+            return fp;
+        });
+        const memberSince = message.member?.joinedTimestamp || entry.joinedAt || now;
+        const handled = entry.pending || now - (_justBanned.get(key) || 0) < JUST_BANNED_MS;
+        if (!handled && now - memberSince < ANTISPAM_NEWBIE_DAYS * DAY_MS) {
+            const match = bannedContent.findMatch(await pendingFp);
+            if (match) {
+                const why = `${bannedContent.describeMatch(match)} (joined ${Math.floor((now - memberSince) / DAY_MS)}d ago)`;
+                const res = await _banAndPurge(client, message, { ...entry, joinedAt: memberSince }, why, { key: tracked.k });
+                if (res.ok) {
+                    _justBanned.set(key, Date.now());
+                    delete st.users[key];
+                } else {
+                    entry.pending = _pendingRecord('ban', why, message, entry, now);
+                }
+                _save();
+                return true;
+            }
+        }
+    }
 
     // Deterministic triggers first (free, instant), then the decision-gated
     // fast triggers (owner 2026-12-15: decision API for faster reaction).
@@ -757,6 +806,9 @@ async function _processMessage(client, message, key) {
         // Fresh account → ban + purge.
         const res = await _banAndPurge(client, message, entry, why, burst);
         if (res.ok) {
+            _justBanned.set(key, Date.now());
+            bannedContent.learn(entry.msgs.filter(m => m.k === burst.key).map(m => m.f),
+                { userId: message.author.id, tag: message.author.tag }, { shortText: true });
             delete st.users[key]; // processing finished — the entity is not remembered
         } else {
             entry.pending = _pendingRecord('ban', why, message, entry, now);
@@ -781,6 +833,7 @@ async function _processMessage(client, message, key) {
 module.exports = {
     initAntispam,
     handleAntispamMessage,
+    getTrackedMessages,
     resumePendingAntispam,
     normalizeContent,
     attachmentSig,

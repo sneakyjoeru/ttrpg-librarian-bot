@@ -308,7 +308,7 @@ antispam._setDecisionFnForTests(async () => null);
     w11b.join('dupstorm', Date.now());
     await test('fresh joiner: 5 identical in ONE channel within 5m → ban (rapid duplicate trigger)', async () => {
         let r = false;
-        for (let i = 1; i <= 5; i++) r = await antispam.handleAntispamMessage(w11b.client, w11b.msg('dupstorm', 'JOIN MY SERVER free codes', 'c1'));
+        for (let i = 1; i <= 5; i++) r = await antispam.handleAntispamMessage(w11b.client, w11b.msg('dupstorm', 'STORM join my other server', 'c1'));
         assert.strictEqual(r, true, '5 identical in 5m triggers without @everyone or 5 channels');
         assert.strictEqual(w11b.bans.length, 1);
     });
@@ -401,7 +401,7 @@ antispam._setDecisionFnForTests(async () => null);
         const wf = makeWorld();
         wf.guild.members.ban = async () => { const e = new Error('Missing Permissions'); e.code = 50013; throw e; };
         wf.join('nofail', Date.now());
-        for (let i = 1; i <= 5; i++) await antispam.handleAntispamMessage(wf.client, wf.msg('nofail', 'JOIN MY SERVER free codes', `c${i}`));
+        for (let i = 1; i <= 5; i++) await antispam.handleAntispamMessage(wf.client, wf.msg('nofail', 'NOFAIL join my third server', `c${i}`));
         const st2 = JSON.parse(fs.readFileSync(path.join(tmp, 'data', 'antispam.json'), 'utf8'));
         const entry = st2.users[`${G}:nofail`];
         assert.ok(entry && entry.pending, 'failed ban leaves a pending record');

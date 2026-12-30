@@ -65,6 +65,7 @@ const { inFlightMessages } = require('./src/utils/inFlightTracker');
 const watchdog = require('./src/utils/watchdog');
 const newbieScanner = require('./src/services/newbieScanner');
 const antispam = require('./src/services/antispam');
+const bannedContent = require('./src/services/bannedContent');
 
 // Process boot timestamp: a message created AFTER this process started can
 // never be "abandoned"/"missed" from a previous session — the live handler
@@ -78,6 +79,7 @@ const client = new Client({
         GatewayIntentBits.GuildMessages,
         GatewayIntentBits.GuildMessageReactions,
         GatewayIntentBits.GuildMembers,
+        GatewayIntentBits.GuildModeration, // ban/unban audit entries (bannedContent.js)
         GatewayIntentBits.MessageContent
     ],
     partials: [Partials.Message, Partials.Reaction, Partials.User]
@@ -659,6 +661,12 @@ CRITICAL REQUIREMENTS:
 // Newbie scanner (optional feature): start watching members who join.
 client.on('guildMemberAdd', (member) => {
     try { newbieScanner.handleNewbieJoin(member); } catch (err) { console.error('[NewbieScanner] join hook failed:', err); }
+});
+
+// Returning-spammer rule: learn from bans made by human moderators, forget on unban.
+client.on(Events.GuildAuditLogEntryCreate, (entry, guild) => {
+    bannedContent.handleAuditEntry(client, entry, guild, antispam.getTrackedMessages)
+        .catch(err => console.error('[BannedContent] audit hook failed:', err));
 });
 
 client.on('channelUpdate', (oldChannel, newChannel) => {

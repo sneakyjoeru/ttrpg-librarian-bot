@@ -30,6 +30,7 @@ const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
 const { PermissionFlagsBits } = require('discord.js');
+const bannedContent = require('./bannedContent');
 const {
     NEWBIE_SCANNER_ENABLED,
     NEWBIE_SCANNER_GUILD_IDS,
@@ -528,7 +529,10 @@ async function _processMessage(client, message, key) {
             entry.status = 'banned';
             entry.bannedAt = Date.now();
             _save();
-            await _banAndPurge(client, message, entry, banWhy);
+            const fp = await bannedContent.fingerprint(client, message); // before the purge deletes the files
+            if (await _banAndPurge(client, message, entry, banWhy)) {
+                bannedContent.learn([fp], { userId: message.author.id, tag: message.author.tag }, { shortText: true });
+            }
             entry.messages = [];
             entry.texts = [];
             _save();

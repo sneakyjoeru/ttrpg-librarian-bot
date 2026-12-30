@@ -52,6 +52,7 @@ const ANTISPAM_DUP_COUNT = 5;                         // identical messages in t
 const ANTISPAM_NEWBIE_DAYS = 7;                       // joined within this many days → ban branch
 const ANTISPAM_TIMEOUT_DAYS = 7;                      // timeout length for the longer-tenure branch
 const ANTISPAM_MIN_MESSAGE_LEN = 5;                   // text-only messages shorter than this are not tracked (false-positive guard); messages with attachments always are
+const BANNED_CONTENT_STATE_PATH = './data/banned-content.json'; // content that got people banned; a new member posting it once is banned (src/services/bannedContent.js)
 
 // Ollama runs as a Docker container on the N150 host. The librarian bot also
 // runs in a container and is attached to the shared `ollama_default` network
@@ -457,6 +458,7 @@ module.exports = {
     ANTISPAM_NEWBIE_DAYS,
     ANTISPAM_TIMEOUT_DAYS,
     ANTISPAM_MIN_MESSAGE_LEN,
+    BANNED_CONTENT_STATE_PATH,
     OLLAMA_URL,
     OLLAMA_MODEL,
     TIMEZONE,
