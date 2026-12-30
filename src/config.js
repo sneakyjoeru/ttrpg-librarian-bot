@@ -50,6 +50,8 @@ const ANTISPAM_MENTION_COUNT = 5;                     // @everyone mentions in t
 const ANTISPAM_DUP_WINDOW_MS = 5 * 60 * 1000;         // 5-minute window for the rapid-duplicate trigger (owner 2026-12-15: "duplicate burst - also within 5m")
 const ANTISPAM_DUP_COUNT = 5;                         // identical messages in that window that confirm a rapid-duplicate burst (any channel count)
 const ANTISPAM_NEWBIE_DAYS = 7;                       // joined within this many days → ban branch
+const ANTISPAM_LINK_WINDOW_MS = 10 * 1000;            // 10-second window for the link-spread trigger (owner 2026-12-30)
+const ANTISPAM_LINK_CHANNELS = 3;                     // messages with links in this many distinct channels in that window confirm spam, even when all differ
 const ANTISPAM_TIMEOUT_DAYS = 7;                      // timeout length for the longer-tenure branch
 const ANTISPAM_MIN_MESSAGE_LEN = 5;                   // text-only messages shorter than this are not tracked (false-positive guard); messages with attachments always are
 const BANNED_CONTENT_STATE_PATH = './data/banned-content.json'; // content that got people banned; a new member posting it once is banned (src/services/bannedContent.js)
@@ -456,6 +458,8 @@ module.exports = {
     ANTISPAM_DUP_WINDOW_MS,
     ANTISPAM_DUP_COUNT,
     ANTISPAM_NEWBIE_DAYS,
+    ANTISPAM_LINK_WINDOW_MS,
+    ANTISPAM_LINK_CHANNELS,
     ANTISPAM_TIMEOUT_DAYS,
     ANTISPAM_MIN_MESSAGE_LEN,
     BANNED_CONTENT_STATE_PATH,

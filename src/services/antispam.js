@@ -41,11 +41,17 @@
 // less than ANTISPAM_NEWBIE_DAYS ago posts content that already got somebody
 // banned (see bannedContent.js).
 //
+// Link-spread trigger (owner 2026-12-30): messages with links in
+// ANTISPAM_LINK_CHANNELS (3) or more distinct channels within
+// ANTISPAM_LINK_WINDOW_MS (10 s) are spam even when every message differs. It
+// counts channels, not links, so one message is never enough.
+//
 // State: ./data/antispam.json
-//   { users: { "<guildId>:<userId>": { joinedAt, msgs: [ { k, c, m, t, e, f } ],
+//   { users: { "<guildId>:<userId>": { joinedAt, msgs: [ { k, c, m, t, e, l, f } ],
 //     status, timedOutUntil?, bannedAt?, updatedAt } } }
 //   k = message key, c = channel id, m = message id, t = timestamp (ms),
-//   e = mentioned @everyone, f = content fingerprint (bannedContent.js).
+//   e = mentioned @everyone, l = time Discord received a message with a link
+//   (absent without one), f = content fingerprint (bannedContent.js).
 //   msgs is pruned to ANTISPAM_WINDOW_MS on every message and at init.
 //   Banned/timed-out entities are NOT remembered once the action succeeded;
 //   a FAILED ban/timeout is kept as a `pending` record, retried every 5 min
@@ -67,6 +73,8 @@ const {
     ANTISPAM_DUP_WINDOW_MS,
     ANTISPAM_DUP_COUNT,
     ANTISPAM_NEWBIE_DAYS,
+    ANTISPAM_LINK_WINDOW_MS,
+    ANTISPAM_LINK_CHANNELS,
     ANTISPAM_TIMEOUT_DAYS,
     ANTISPAM_MIN_MESSAGE_LEN,
     MODLOG_CHANNEL_ID,
@@ -253,6 +261,23 @@ function findFastDuplicateBurst(msgs, now) {
     return null;
 }
 
+/**
+ * Link-spread trigger: messages with links in ANTISPAM_LINK_CHANNELS or more
+ * distinct channels inside one ANTISPAM_LINK_WINDOW_MS window ending at the
+ * newest of them. Uses the time Discord received each message, so a slow image
+ * check cannot stretch the window. Returns the burst (with its messages) or null.
+ * @param {{c:string,m:string,l?:number}[]} msgs
+ */
+function findLinkSpread(msgs) {
+    const withLinks = (msgs || []).filter(m => m.l);
+    if (!withLinks.length) return null;
+    const newest = Math.max(...withLinks.map(m => m.l));
+    const fresh = withLinks.filter(m => m.l >= newest - ANTISPAM_LINK_WINDOW_MS);
+    const channels = new Set(fresh.map(m => m.c));
+    if (channels.size < ANTISPAM_LINK_CHANNELS) return null;
+    return { msgs: fresh, count: fresh.length, channels };
+}
+
 // ---------------------------------------------------------------------------
 // Decision model (owner 2026-12-15: "decision making api, llm fallback -> ban
 // if matches"; the Google AI Studio decision key lives in secrets_discord.php /
@@ -419,6 +444,7 @@ function initAntispam(client = null) {
         `${ANTISPAM_DUP_WINDOW_MS / 60000}m (any channels); @everyone >${ANTISPAM_CHANNEL_THRESHOLD}-channel bursts and ` +
         `${FAST_DUP_COUNT}x/${FAST_DUP_WINDOW_MS / 60000}m are decision-model gated → ban (<${ANTISPAM_NEWBIE_DAYS}d tenure) or ` +
         `${ANTISPAM_TIMEOUT_DAYS}d timeout + purge; state pruned (${pruned} stale user(s)).`);
+    console.log(`[Antispam] Link-spread rule: links in >=${ANTISPAM_LINK_CHANNELS} channels within ${ANTISPAM_LINK_WINDOW_MS / 1000}s.`);
     console.log(`[Antispam] Returning-spammer rule: ${bannedContent.count()} banned item(s) remembered; ` +
         `one post by a member who joined <${ANTISPAM_NEWBIE_DAYS}d ago → ban.`);
     if (client) {
@@ -509,6 +535,13 @@ function _attachmentNote(message) {
     return ` [${list.length} attachment(s): ${list.map(a => a.name || 'file').join(', ')}]`;
 }
 
+/** Delete the messages of a burst (link spreads carry their own list). */
+function _deleteBurst(client, entry, burst) {
+    if (burst?.msgs) return _deleteTracked(client, burst.msgs); // different messages: no shared key
+    const windowStart = burst ? Date.now() - (burst.windowMs || ANTISPAM_WINDOW_MS) : undefined;
+    return _deleteTracked(client, entry.msgs, burst ? burst.key : undefined, windowStart);
+}
+
 /**
  * Delete ONLY the spammer's burst messages: those carrying the burst key
  * inside the burst window (owner 2026-12-15: "Must only delete messages of
@@ -562,9 +595,7 @@ async function _banAndPurge(client, message, entry, why, burst) {
         banError = err.message;
         console.error(`[Antispam] Ban failed for ${user.tag} (${user.id}):`, err.message);
     }
-    const now = Date.now();
-    const windowStart = burst ? now - (burst.windowMs || ANTISPAM_WINDOW_MS) : undefined;
-    const deleted = await _deleteTracked(client, entry.msgs, burst ? burst.key : undefined, windowStart);
+    const deleted = await _deleteBurst(client, entry, burst);
     const total = entry.msgs.length;
     console.log(`[Antispam] ${banned ? 'BANNED' : 'BAN FAILED'} ${user.tag} (${user.id}) — ${why}; messages removed ${deleted}/${total}.`);
     if (banned) {
@@ -585,9 +616,7 @@ async function _banAndPurge(client, message, entry, why, burst) {
 
 async function _timeoutAndPurge(client, message, entry, why, burst) {
     const user = message.author;
-    const now = Date.now();
-    const windowStart = burst ? now - (burst.windowMs || ANTISPAM_WINDOW_MS) : undefined;
-    const deleted = await _deleteTracked(client, entry.msgs, burst ? burst.key : undefined, windowStart);
+    const deleted = await _deleteBurst(client, entry, burst);
     const total = entry.msgs.length;
 
     const member = message.member || await message.guild.members.fetch(user.id).catch(() => null);
@@ -712,6 +741,7 @@ async function _processMessage(client, message, key) {
     let tracked = null;
     if (isTrackable(message) && !entry.msgs.some(m => m.m === message.id)) {
         tracked = { k: messageKey(message), c: message.channel.id, m: message.id, t: now, e: mentionsEveryone(message) };
+        if (/https?:\/\/\S/i.test(message.content || '')) tracked.l = message.createdTimestamp || now;
         entry.msgs.push(tracked);
     }
     entry.updatedAt = now;
@@ -754,6 +784,8 @@ async function _processMessage(client, message, key) {
         burst = findRapidDuplicateBurst(entry.msgs, now);
         if (burst) burst.windowMs = ANTISPAM_DUP_WINDOW_MS;
     }
+    // Only a new link message can complete a link spread.
+    if (!burst && tracked?.l) burst = findLinkSpread(entry.msgs);
     if (!burst) {
         burst = findMentionBurst(entry.msgs, now);
         if (burst) { burst.windowMs = ANTISPAM_MENTION_WINDOW_MS; gated = true; }
@@ -768,7 +800,7 @@ async function _processMessage(client, message, key) {
     // threshold go through the decision model — "ban if matches", no certainty
     // no action. Plain duplicate bursts (and single-channel @everyone bursts,
     // which the mention rule does not cover) stay deterministic.
-    if (!gated && burst.channels && burst.channels.size > ANTISPAM_CHANNEL_THRESHOLD) {
+    if (!gated && !burst.msgs && burst.channels && burst.channels.size > ANTISPAM_CHANNEL_THRESHOLD) {
         const winStart = now - (burst.windowMs || ANTISPAM_WINDOW_MS);
         if ((entry.msgs || []).some(m => m.k === burst.key && m.e && m.t >= winStart)) gated = true;
     }
@@ -794,9 +826,11 @@ async function _processMessage(client, message, key) {
     const joinedAt = entry.joinedAt || message.member?.joinedTimestamp || now;
     const tenureDays = Math.floor((now - joinedAt) / DAY_MS);
     const windowMin = Math.round((burst.windowMs || ANTISPAM_WINDOW_MS) / 60000);
-    const head = burst.count === undefined
-        ? `same message posted in ${burst.channels.size} channel(s) within ${windowMin}m`
-        : `same message posted ${burst.count}x within ${windowMin}m` + (burst.similar ? ' (similar messages)' : '');
+    const head = burst.msgs
+        ? `${burst.count} messages with links in ${burst.channels.size} channels within ${ANTISPAM_LINK_WINDOW_MS / 1000}s`
+        : burst.count === undefined
+            ? `same message posted in ${burst.channels.size} channel(s) within ${windowMin}m`
+            : `same message posted ${burst.count}x within ${windowMin}m` + (burst.similar ? ' (similar messages)' : '');
     const why = head +
         (tenureDays < ANTISPAM_NEWBIE_DAYS
             ? ` (joined ${tenureDays}d ago)`
@@ -807,7 +841,7 @@ async function _processMessage(client, message, key) {
         const res = await _banAndPurge(client, message, entry, why, burst);
         if (res.ok) {
             _justBanned.set(key, Date.now());
-            bannedContent.learn(entry.msgs.filter(m => m.k === burst.key).map(m => m.f),
+            bannedContent.learn((burst.msgs || entry.msgs.filter(m => m.k === burst.key)).map(m => m.f),
                 { userId: message.author.id, tag: message.author.tag }, { shortText: true });
             delete st.users[key]; // processing finished — the entity is not remembered
         } else {
@@ -844,6 +878,7 @@ module.exports = {
     findMentionBurst,
     findRapidDuplicateBurst,
     findFastDuplicateBurst,
+    findLinkSpread,
     classifySpamBurst,
     _setDecisionFnForTests,
 };

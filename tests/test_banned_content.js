@@ -27,13 +27,13 @@ async function test(name, fn) {
     catch (e) { console.log(`  \u2717 ${name}: ${e.message}`); failed++; }
 }
 
-const world = { bans: [], timeouts: [], modlog: [], members: {}, users: {} };
+const world = { bans: [], timeouts: [], modlog: [], deleted: [], members: {}, users: {} };
 const guild = {
     id: G,
     members: { ban: async (uid, opts) => { world.bans.push({ uid, opts }); }, fetch: async (uid) => world.members[uid] || null },
 };
 const client = {
-    channels: { fetch: async (id) => ({ messages: { delete: async () => {} }, send: async (p) => { if (id === cfg.MODLOG_CHANNEL_ID) world.modlog.push(p); } }) },
+    channels: { fetch: async (id) => ({ messages: { delete: async (mid) => { world.deleted.push(mid); } }, send: async (p) => { if (id === cfg.MODLOG_CHANNEL_ID) world.modlog.push(p); } }) },
     users: { fetch: async (id) => world.users[id] || null },
     rest: { post: async (_r, { body }) => ({ refreshed_urls: body.attachment_urls.map(u => ({ original: u, refreshed: u })) }) },
 };
@@ -83,6 +83,39 @@ const AD = 'Hey @everyone! Sorry for the post. I am a freelance digital artist a
         await post('rep', 'JOIN MY SERVER free codes'); await post('rep', 'JOIN MY SERVER free codes', 'c2');
         assert.strictEqual(await post('rep', 'JOIN MY SERVER free codes', 'c3'), true);
         assert.ok(isBanned('rep'));
+    });
+
+    console.log('different links spread over channels (3 channels / 10 s)');
+    const T0 = Date.now();
+    const at = (uid, content, ch, sec) => antispam.handleAntispamMessage(client, {
+        id: `m${++n}`, content, createdTimestamp: T0 + sec * 1000, webhookId: null,
+        author: { id: uid, bot: false, tag: uid, username: uid }, member: world.members[uid], guild, channel: { id: ch }, attachments: null,
+    });
+    await test('new member: 3 different link messages in 3 channels → ban', async () => {
+        join('sp1', 0);
+        assert.strictEqual(await at('sp1', 'look https://a.example/1', 'x1', 0), false);
+        assert.strictEqual(await at('sp1', 'wow https://b.example/2', 'x2', 4), false);
+        assert.strictEqual(await at('sp1', 'nice https://c.example/3', 'x3', 9), true);
+        assert.ok(isBanned('sp1'));
+        assert.ok(world.bans.at(-1).opts.reason.includes('3 messages with links in 3 channels within 10s'));
+    });
+    await test('older member: same pattern → timeout, not a ban; only the burst is deleted', async () => {
+        join('sp2', 150);
+        world.deleted.length = 0;
+        await at('sp2', 'my normal chat with https://ok.example/', 'x9', -600);
+        await at('sp2', 'look https://a.example/1', 'x1', 0);
+        await at('sp2', 'wow https://b.example/2', 'x2', 1);
+        assert.strictEqual(await at('sp2', 'nice https://c.example/3', 'x3', 2), true);
+        assert.ok(world.timeouts.includes('sp2') && !isBanned('sp2'));
+        assert.strictEqual(world.deleted.length, 3);
+    });
+    await test('slower than 10 s, only 2 channels, or without links: no action', async () => {
+        join('ok1', 0);
+        for (let i = 0; i < 5; i++) assert.strictEqual(await at('ok1', `see https://a.example/${i}`, `x${i}`, i * 6), false);
+        join('ok2', 0);
+        for (let i = 0; i < 6; i++) assert.strictEqual(await at('ok2', `see https://a.example/${i}`, `x${i % 2}`, i), false);
+        join('ok3', 0);
+        for (let i = 0; i < 4; i++) assert.strictEqual(await at('ok3', `plain message number ${i}`, `x${i}`, i), false);
     });
 
     console.log('returning spammer');
