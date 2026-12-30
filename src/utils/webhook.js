@@ -1,5 +1,18 @@
-const { trackMessage } = require('./messageTracker');
+const { trackMessage, isSpamSource } = require('./messageTracker');
 const { chunkAttachmentsBySize } = require('./mediaCompressor');
+
+/**
+ * Track a message sent in place of a user message. Returns false when the user
+ * message was judged spam while this one was being sent: it is deleted again.
+ */
+async function trackRepost(sentMsg, message) {
+    if (!sentMsg) return true;
+    trackMessage(sentMsg.id, message.author.id, message.channel.id, message.id);
+    if (!isSpamSource(message.id)) return true;
+    await message.channel.messages.delete(sentMsg.id)
+        .catch(err => { if (err.code !== 10008) console.warn('[Webhook] Could not delete a spam repost:', err.message); });
+    return false;
+}
 
 // === In-progress status helpers (mirrors robot-joe's webhook.js) ===
 // The ⏳ indicator is appended to working placeholder messages so the startup
@@ -40,6 +53,7 @@ function extractPlaceholderBaseContent(content) {
 }
 
 async function sendRepostedMessage(client, message, content, attachments, suppressEmbeds = false, fileLimitBytes = 0, fallbackContent = null) {
+    if (isSpamSource(message.id)) return;
     const DISCORD_MAX_ATTACHMENTS = 10;
     const allFiles = attachments || [];
 
@@ -93,9 +107,7 @@ async function sendRepostedMessage(client, message, content, attachments, suppre
                     if (threadId) options.threadId = threadId;
                     if (suppressEmbeds) options.flags = 4; // SuppressEmbeds
                     const sentWebhookMsg = await webhook.send(options);
-                    if (sentWebhookMsg) {
-                        trackMessage(sentWebhookMsg.id, message.author.id, message.channel.id);
-                    }
+                    if (!await trackRepost(sentWebhookMsg, message)) return;
                 }
                 reposted = true;
             }
@@ -121,9 +133,7 @@ async function sendRepostedMessage(client, message, content, attachments, suppre
                 
                 try {
                     const sentMsg = await message.channel.send(sendOptions);
-                    if (sentMsg) {
-                        trackMessage(sentMsg.id, message.author.id, message.channel.id);
-                    }
+                    if (!await trackRepost(sentMsg, message)) return;
                 } catch (botErr) {
                     if (botErr.code === 40005) {
                         console.log('[Bot Fallback] File too large for bot. Sending text only.');
@@ -138,9 +148,7 @@ async function sendRepostedMessage(client, message, content, attachments, suppre
                             sendOptions.content += '\n\n*(Attachment removed: File too large)*';
                         }
                         const sentMsg = await message.channel.send(sendOptions);
-                        if (sentMsg) {
-                            trackMessage(sentMsg.id, message.author.id, message.channel.id);
-                        }
+                        if (!await trackRepost(sentMsg, message)) return;
                     } else {
                         throw botErr;
                     }
@@ -153,6 +161,7 @@ async function sendRepostedMessage(client, message, content, attachments, suppre
 }
 
 async function sendWorkingPlaceholder(client, message, originalUrl = '') {
+    if (isSpamSource(message.id)) return { sentMsg: null, isWebhook: false, webhookClient: null, originalMessage: message };
     let reposted = false;
     let sentMsg = null;
     let isWebhook = false;
@@ -210,9 +219,7 @@ async function sendWorkingPlaceholder(client, message, originalUrl = '') {
         }
     }
 
-    if (sentMsg) {
-        trackMessage(sentMsg.id, message.author.id, message.channel.id);
-    }
+    if (!await trackRepost(sentMsg, message)) sentMsg = null;
 
     return { sentMsg, isWebhook, webhookClient, originalMessage: message };
 }
@@ -220,6 +227,8 @@ async function sendWorkingPlaceholder(client, message, originalUrl = '') {
 async function updatePlaceholderStage(placeholder, content, suppressEmbeds = true) {
     const { sentMsg, isWebhook, webhookClient } = placeholder;
     if (!sentMsg) return;
+    const source = placeholder.originalMessage;
+    if (isSpamSource(source.id)) return; // antispam deleted the placeholder
 
     // Keep the ⏳ indicator on stage updates so the startup cleanup scan can
     // find abandoned placeholders even after stage updates (the scan looks
@@ -355,7 +364,7 @@ async function updateWorkingPlaceholder(placeholder, finalContent, attachments, 
                     };
                     if (threadId) sendOptions.threadId = threadId;
                     if (suppressEmbeds) sendOptions.flags = 4;
-                    await webhookClient.send(sendOptions);
+                    if (!await trackRepost(await webhookClient.send(sendOptions), source)) return;
                 }
             } catch (err) {
                 if (err.code === 40005) {
@@ -374,7 +383,7 @@ async function updateWorkingPlaceholder(placeholder, finalContent, attachments, 
                         if (suppressEmbeds) sendOptions.flags = 4;
                         
                         try {
-                            await placeholder.originalMessage.channel.send(sendOptions);
+                            if (!await trackRepost(await source.channel.send(sendOptions), source)) return;
                         } catch (botErr) {
                             if (botErr.code === 40005) {
                                 console.log('[Bot Fallback] File also too large for bot. Sending text only.');
@@ -388,7 +397,7 @@ async function updateWorkingPlaceholder(placeholder, finalContent, attachments, 
                                     }
                                     sendOptions.content += '\n\n*(Attachment removed: File too large)*';
                                 }
-                                await placeholder.originalMessage.channel.send(sendOptions);
+                                if (!await trackRepost(await source.channel.send(sendOptions), source)) return;
                             } else {
                                 throw botErr;
                             }
@@ -425,13 +434,13 @@ async function updateWorkingPlaceholder(placeholder, finalContent, attachments, 
                     if (suppressEmbeds) sendOptions.flags = 4;
                     
                     try {
-                        await placeholder.originalMessage.channel.send(sendOptions);
+                        if (!await trackRepost(await source.channel.send(sendOptions), source)) return;
                     } catch (botErr) {
                         if (botErr.code === 40005) {
                             console.log('[Bot] File too large for bot send. Sending text only.');
                             sendOptions.files = [];
                             sendOptions.flags = 0;
-                            await placeholder.originalMessage.channel.send(sendOptions);
+                            if (!await trackRepost(await source.channel.send(sendOptions), source)) return;
                         } else {
                             throw botErr;
                         }

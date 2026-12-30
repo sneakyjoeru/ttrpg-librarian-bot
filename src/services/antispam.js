@@ -32,6 +32,11 @@
 //     their account (a veteran account broadcasting identical posts is
 //     usually compromised).
 //
+// ALL spam messages go away with either action (owner 2026-12-30): every
+// tracked copy, messages sent before the timeout took effect but processed
+// after it, and the bot's own reposts of the spam links. Other messages of an
+// older member are never touched.
+//
 // Exempt: bots, webhook messages, members with Administrator/BanMembers or the
 // ADMIN/DM role (same exemption list as the newbie scanner).
 //
@@ -95,6 +100,7 @@ const {
 } = require('../config');
 const axios = require('axios');
 const bannedContent = require('./bannedContent');
+const { markSpamSources, findReposts } = require('../utils/messageTracker');
 
 const STATE_PATH = path.resolve(process.cwd(), ANTISPAM_STATE_PATH);
 const BAN_DELETE_SECONDS = 7 * 24 * 60 * 60; // Discord maximum for ban-time purge
@@ -219,7 +225,7 @@ function findMentionBurst(msgs, now) {
         similar = texts.every(t => t === base || _jaccard(base, t) >= 0.6);
         if (!similar) return null;
     }
-    return { key: fresh[0].k, count: everyone.length, channels, similar };
+    return { key: fresh[0].k, msgs: fresh, count: everyone.length, channels, similar };
 }
 
 /**
@@ -275,7 +281,7 @@ function findLinkSpread(msgs) {
     const fresh = withLinks.filter(m => m.l >= newest - ANTISPAM_LINK_WINDOW_MS);
     const channels = new Set(fresh.map(m => m.c));
     if (channels.size < ANTISPAM_LINK_CHANNELS) return null;
-    return { msgs: fresh, count: fresh.length, channels };
+    return { links: true, msgs: fresh, count: fresh.length, channels };
 }
 
 // ---------------------------------------------------------------------------
@@ -535,30 +541,48 @@ function _attachmentNote(message) {
     return ` [${list.length} attachment(s): ${list.map(a => a.name || 'file').join(', ')}]`;
 }
 
-/** Delete the messages of a burst (link spreads carry their own list). */
-function _deleteBurst(client, entry, burst) {
-    if (burst?.msgs) return _deleteTracked(client, burst.msgs); // different messages: no shared key
-    const windowStart = burst ? Date.now() - (burst.windowMs || ANTISPAM_WINDOW_MS) : undefined;
-    return _deleteTracked(client, entry.msgs, burst ? burst.key : undefined, windowStart);
+/**
+ * The spam messages of a burst: its own messages plus every other tracked copy
+ * of them, however old. A link spread also takes the link messages leading up
+ * to it (each within the window of the next). A veteran's normal chat is never
+ * part of it (owner 2026-12-15: "Must only delete messages of spammer").
+ */
+function _spamMessages(entry, burst) {
+    const all = entry.msgs || [];
+    const keys = new Set(burst.msgs ? burst.msgs.map(m => m.k) : [burst.key]);
+    const spam = new Set(all.filter(m => keys.has(m.k)));
+    if (burst.links) {
+        let from = Math.min(...burst.msgs.map(m => m.l));
+        for (const m of all.filter(x => x.l).sort((a, b) => b.l - a.l)) {
+            if (m.l < from - ANTISPAM_LINK_WINDOW_MS) break;
+            spam.add(m);
+            from = Math.min(from, m.l);
+        }
+    }
+    return [...spam];
 }
 
-/**
- * Delete ONLY the spammer's burst messages: those carrying the burst key
- * inside the burst window (owner 2026-12-15: "Must only delete messages of
- * spammer" — a veteran's older normal chat is never touched).
- */
-async function _deleteTracked(client, msgs, key, windowStart) {
+async function _deleteMessage(client, channelId, messageId) {
+    try {
+        const ch = await client.channels.fetch(channelId);
+        await ch.messages.delete(messageId);
+        return true;
+    } catch (err) {
+        if (err.code === 10008) return true; // already gone (ban purge or repost got it first)
+        console.warn(`[Antispam] Could not delete message ${messageId} in ${channelId}: ${err.message}`);
+        return false;
+    }
+}
+
+/** Delete spam messages ({ c, m }) and the bot's own reposts of them. */
+async function _deleteSpam(client, spam) {
     let deleted = 0;
-    for (const m of (msgs || [])) {
-        if (key !== undefined && m.k !== key) continue;
-        if (windowStart !== undefined && m.t < windowStart) continue;
-        try {
-            const ch = await client.channels.fetch(m.c);
-            await ch.messages.delete(m.m);
-            deleted++;
-        } catch (err) {
-            if (err.code === 10008) deleted++; // already gone (ban purge got it first)
-        }
+    for (const m of spam) if (await _deleteMessage(client, m.c, m.m)) deleted++;
+    for (const r of findReposts(spam.map(m => m.m))) {
+        await _deleteMessage(client, r.channelId, r.messageId);
+        // A thread started on the repost (article text, extra media) has its id.
+        const thread = await client.channels.fetch(r.messageId).catch(() => null);
+        if (thread?.isThread?.()) await thread.delete().catch(err => console.warn('[Antispam] Could not delete a repost thread:', err.message));
     }
     return deleted;
 }
@@ -586,6 +610,8 @@ async function _postModlog(client, content, pingAdmins, guild) {
 
 async function _banAndPurge(client, message, entry, why, burst) {
     const user = message.author;
+    const spam = _spamMessages(entry, burst);
+    markSpamSources(spam.map(m => m.m)); // stops reposts that are still downloading
     let banned = false;
     let banError = null;
     try {
@@ -595,8 +621,8 @@ async function _banAndPurge(client, message, entry, why, burst) {
         banError = err.message;
         console.error(`[Antispam] Ban failed for ${user.tag} (${user.id}):`, err.message);
     }
-    const deleted = await _deleteBurst(client, entry, burst);
-    const total = entry.msgs.length;
+    const deleted = await _deleteSpam(client, spam);
+    const total = spam.length;
     console.log(`[Antispam] ${banned ? 'BANNED' : 'BAN FAILED'} ${user.tag} (${user.id}) — ${why}; messages removed ${deleted}/${total}.`);
     if (banned) {
         await _postModlog(client,
@@ -616,9 +642,10 @@ async function _banAndPurge(client, message, entry, why, burst) {
 
 async function _timeoutAndPurge(client, message, entry, why, burst) {
     const user = message.author;
-    const deleted = await _deleteBurst(client, entry, burst);
-    const total = entry.msgs.length;
+    const spam = _spamMessages(entry, burst);
+    markSpamSources(spam.map(m => m.m)); // stops reposts that are still downloading
 
+    // Timeout first: nothing new can be posted while the spam is being deleted.
     const member = message.member || await message.guild.members.fetch(user.id).catch(() => null);
     let timedOut = false;
     let timeoutError = null;
@@ -626,6 +653,7 @@ async function _timeoutAndPurge(client, message, entry, why, burst) {
         try {
             await member.timeout(ANTISPAM_TIMEOUT_DAYS * DAY_MS, `Antispam: ${why}`.slice(0, 500));
             timedOut = true;
+            _timedOut.set(_key(message.guild.id, user.id), { from: message.createdTimestamp || 0, to: Date.now() + TIMEOUT_GRACE_MS });
         } catch (err) {
             timeoutError = err.message;
             console.error(`[Antispam] Timeout failed for ${user.tag} (${user.id}):`, err.message);
@@ -633,6 +661,8 @@ async function _timeoutAndPurge(client, message, entry, why, burst) {
     } else {
         timeoutError = 'member object unavailable';
     }
+    const deleted = await _deleteSpam(client, spam);
+    const total = spam.length;
 
     console.log(`[Antispam] ${timedOut ? 'TIMED OUT' : 'TIMEOUT FAILED'} ${user.tag} (${user.id}) — ${why}; messages removed ${deleted}/${total}.`);
 
@@ -689,6 +719,11 @@ const _userChains = new Map(); // serialise per user: a fast spammer must not ra
 // second ban report through the returning-spammer rule.
 const _justBanned = new Map(); // key -> ban time (ms)
 const JUST_BANNED_MS = 60 * 1000;
+// Members timed out by this process -> { from, to }: the time between the
+// triggering message and the timeout. What they posted in it is the rest of the
+// burst, waiting in the queue; it is deleted when its turn comes.
+const _timedOut = new Map();
+const TIMEOUT_GRACE_MS = 2000; // clock difference to Discord
 
 /** Tracked messages of one member (bannedContent.js learns from them on a manual ban). */
 function getTrackedMessages(guildId, userId) {
@@ -716,6 +751,17 @@ function handleAntispamMessage(client, message) {
 async function _processMessage(client, message, key) {
     const st = _load();
     const now = Date.now();
+
+    const cut = _timedOut.get(key);
+    const sentAt = message.createdTimestamp || now;
+    if (cut && sentAt >= cut.from && sentAt <= cut.to) {
+        const late = [{ c: message.channel.id, m: message.id }];
+        markSpamSources([message.id]);
+        const n = await _deleteSpam(client, late);
+        console.log(`[Antispam] Rest of the burst from ${message.author.tag} (${message.author.id}): message ${message.id} ${n ? 'removed' : 'NOT removed'}.`);
+        return true;
+    }
+
     let entry = st.users[key];
     if (!entry) {
         entry = st.users[key] = {
@@ -800,7 +846,7 @@ async function _processMessage(client, message, key) {
     // threshold go through the decision model — "ban if matches", no certainty
     // no action. Plain duplicate bursts (and single-channel @everyone bursts,
     // which the mention rule does not cover) stay deterministic.
-    if (!gated && !burst.msgs && burst.channels && burst.channels.size > ANTISPAM_CHANNEL_THRESHOLD) {
+    if (!gated && !burst.links && burst.channels && burst.channels.size > ANTISPAM_CHANNEL_THRESHOLD) {
         const winStart = now - (burst.windowMs || ANTISPAM_WINDOW_MS);
         if ((entry.msgs || []).some(m => m.k === burst.key && m.e && m.t >= winStart)) gated = true;
     }
@@ -826,7 +872,7 @@ async function _processMessage(client, message, key) {
     const joinedAt = entry.joinedAt || message.member?.joinedTimestamp || now;
     const tenureDays = Math.floor((now - joinedAt) / DAY_MS);
     const windowMin = Math.round((burst.windowMs || ANTISPAM_WINDOW_MS) / 60000);
-    const head = burst.msgs
+    const head = burst.links
         ? `${burst.count} messages with links in ${burst.channels.size} channels within ${ANTISPAM_LINK_WINDOW_MS / 1000}s`
         : burst.count === undefined
             ? `same message posted in ${burst.channels.size} channel(s) within ${windowMin}m`

@@ -340,8 +340,10 @@ antispam._setDecisionFnForTests(async () => null);
         assert.ok(post.content.includes('two-factor'), 'general post asks them to fix security');
         assert.deepStrictEqual(post.allowedMentions.users, ['vet']);
     });
-    await test('after timeout, messages inside the window are ignored', async () => {
-        assert.strictEqual(await antispam.handleAntispamMessage(w3.client, w3.msg('vet', 'same ad text here', 'c6')), false);
+    await test('rest of the burst after the timeout is deleted, without a second timeout', async () => {
+        const before = w3.deleted.length;
+        assert.strictEqual(await antispam.handleAntispamMessage(w3.client, w3.msg('vet', 'same ad text here', 'c6')), true);
+        assert.strictEqual(w3.deleted.length, before + 1);
         assert.strictEqual(w3.timeouts.length, 1);
     });
 

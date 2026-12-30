@@ -4,13 +4,20 @@
 const trackedMessages = [];
 const MAX_TRACKED_MESSAGES = 1000;
 
+// Ids of user messages that antispam judged to be spam. The bot reposts some
+// links itself; a repost of one of these must go away too, also when its
+// download finishes only after the spammer was punished.
+const spamSources = [];
+const MAX_SPAM_SOURCES = 1000;
+
 /**
  * Tracks a message sent by the bot or its webhooks as being triggered by a specific user.
  * @param {string} messageId - The ID of the message sent by the bot/webhook.
  * @param {string} userId - The ID of the user who triggered the message.
  * @param {string} channelId - The ID of the channel where the message was sent.
+ * @param {string} [sourceId] - The ID of the user message this one replaces.
  */
-function trackMessage(messageId, userId, channelId) {
+function trackMessage(messageId, userId, channelId, sourceId = null) {
     if (!messageId || !userId || !channelId) return;
 
     // Check if already tracked to avoid duplicates
@@ -21,6 +28,7 @@ function trackMessage(messageId, userId, channelId) {
         messageId,
         userId,
         channelId,
+        sourceId,
         timestamp: Date.now()
     });
 
@@ -106,8 +114,26 @@ async function isMessageTiedToUser(msg, userId, username, displayName, client) {
     return false;
 }
 
+/** Remember user messages as spam: they are not reposted from now on. */
+function markSpamSources(messageIds) {
+    for (const id of messageIds) if (!spamSources.includes(id)) spamSources.push(id);
+    if (spamSources.length > MAX_SPAM_SOURCES) spamSources.splice(0, spamSources.length - MAX_SPAM_SOURCES);
+}
+
+function isSpamSource(messageId) {
+    return spamSources.includes(messageId);
+}
+
+/** The bot's own messages that replaced any of these user messages. */
+function findReposts(sourceIds) {
+    return trackedMessages.filter(m => m.sourceId && sourceIds.includes(m.sourceId));
+}
+
 module.exports = {
     trackMessage,
+    markSpamSources,
+    isSpamSource,
+    findReposts,
     isTrackedMessage,
     removeTrackedMessage,
     isMessageTiedToUser
