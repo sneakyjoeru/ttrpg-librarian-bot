@@ -661,6 +661,13 @@ async function _timeoutAndPurge(client, message, entry, why, burst) {
     } else {
         timeoutError = 'member object unavailable';
     }
+    if (!timedOut) {
+        // Discord refused the timeout (e.g. the member's role is above the
+        // bot's): they can go on, so keep deleting their spam for a while.
+        _timedOut.set(_key(message.guild.id, user.id), {
+            from: message.createdTimestamp || 0, to: Date.now() + FAILED_TIMEOUT_CLEANUP_MS, keys: new Set(spam.map(m => m.k)),
+        });
+    }
     const deleted = await _deleteSpam(client, spam);
     const total = spam.length;
 
@@ -719,11 +726,15 @@ const _userChains = new Map(); // serialise per user: a fast spammer must not ra
 // second ban report through the returning-spammer rule.
 const _justBanned = new Map(); // key -> ban time (ms)
 const JUST_BANNED_MS = 60 * 1000;
-// Members timed out by this process -> { from, to }: the time between the
+// Members timed out by this process -> { from, to, keys? }: the time between the
 // triggering message and the timeout. What they posted in it is the rest of the
 // burst, waiting in the queue; it is deleted when its turn comes.
+// `keys` is set when the timeout FAILED: then only repeats of the spam and
+// messages with links are deleted, until `to`.
 const _timedOut = new Map();
 const TIMEOUT_GRACE_MS = 2000; // clock difference to Discord
+const FAILED_TIMEOUT_CLEANUP_MS = 10 * 60 * 1000;
+const LINK_RE = /https?:\/\/\S/i;
 
 /** Tracked messages of one member (bannedContent.js learns from them on a manual ban). */
 function getTrackedMessages(guildId, userId) {
@@ -754,7 +765,8 @@ async function _processMessage(client, message, key) {
 
     const cut = _timedOut.get(key);
     const sentAt = message.createdTimestamp || now;
-    if (cut && sentAt >= cut.from && sentAt <= cut.to) {
+    if (cut && sentAt >= cut.from && sentAt <= cut.to &&
+        (!cut.keys || cut.keys.has(messageKey(message)) || LINK_RE.test(message.content || ''))) {
         const late = [{ c: message.channel.id, m: message.id }];
         markSpamSources([message.id]);
         const n = await _deleteSpam(client, late);
@@ -787,7 +799,7 @@ async function _processMessage(client, message, key) {
     let tracked = null;
     if (isTrackable(message) && !entry.msgs.some(m => m.m === message.id)) {
         tracked = { k: messageKey(message), c: message.channel.id, m: message.id, t: now, e: mentionsEveryone(message) };
-        if (/https?:\/\/\S/i.test(message.content || '')) tracked.l = message.createdTimestamp || now;
+        if (LINK_RE.test(message.content || '')) tracked.l = message.createdTimestamp || now;
         entry.msgs.push(tracked);
     }
     entry.updatedAt = now;

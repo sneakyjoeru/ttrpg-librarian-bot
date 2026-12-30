@@ -159,6 +159,19 @@ const left = () => [...visible.values()];
         assert.deepStrictEqual(left(), []);
     });
 
+    await test('Discord refuses the timeout: spam keeps being deleted, normal chat stays, one report', async () => {
+        visible.clear();
+        modlog.length = 0;
+        const m = member(150);
+        m.timeout = async () => { throw new Error('Missing Permissions'); };
+        for (let i = 0; i < 3; i++) await run(msg('h', m, `deal https://s.example/${i}`, `c${i}`, T + i));
+        for (let i = 3; i < 8; i++) assert.strictEqual(await run(msg('h', m, `deal https://s.example/${i}`, 'c1', Date.now())), true);
+        await run(msg('h', m, 'what is happening here?', 'c1', Date.now()));
+        assert.deepStrictEqual(left(), ['what is happening here?']);
+        assert.strictEqual(modlog.length, 1);
+        assert.ok(modlog[0].includes('timeout FAILED'));
+    });
+
     process.chdir(cwd);
     fs.rmSync(tmp, { recursive: true, force: true });
     console.log(`\n=== ${passed}/${passed + failed} passed ===`);
